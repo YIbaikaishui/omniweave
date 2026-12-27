@@ -1,0 +1,21 @@
+{
+  "defaultTimeoutMs": 12345,
+  "models": [
+    {
+      "id": "demo-video",
+      "cost": 7,
+      "resolution_options": [
+        { "value": "720p", "label": "720P", "cost": 7, "provider_model": "demo-video-hd" }
+      ],
+      "providerChain": [
+        {
+          "providerName": "ark",
+          "providerModel": "demo-video",
+          "taskTypes": ["VIDEO_GENERATION"],
+          "priority": 1,
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}

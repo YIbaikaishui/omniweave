@@ -1,0 +1,156 @@
+# Errors and recoverability
+
+omniweave normalizes failures into a small, stable error contract so callers and fallback chains can make decisions without parsing vendor messages.
+
+Every error carries:
+
+- `code`: a stable `ErrorCode` string;
+- `message`: an English, human-readable description (with optional `messageKey` for localization);
+- `recoverability`: `"recoverable"` (another binding or a retry may succeed) or `"terminal"` (stop and surface the failure);
+- optional `providerName`, `providerModel`, `providerTaskId`, `details`, `status`, `retryAfterMs`.
+
+Provider `process()` methods return `{ error }`; `queryStatus()` methods throw `ProviderError` (or a subclass such as `LlmUpstreamResponseError`) so `runTask()` can react to `recoverability`.
+
+## Error codes
+
+| Code | Default recoverability | Typical cause |
+| --- | --- | --- |
+| `QUOTA_EXCEEDED` | recoverable | HTTP 429, rate limits, exhausted quota/balance |
+| `CONTENT_REJECTED` | terminal | Moderation or safety rejection of input or output |
+| `TIMEOUT` | recoverable | Request or task deadline exceeded |
+| `MODEL_CHANNEL_UNAVAILABLE` | recoverable | Upstream reports no available channel for the model |
+| `PROVIDER_UNAVAILABLE` | recoverable | HTTP 5xx from upstream after retries |
+| `NETWORK_ERROR` | recoverable | DNS failure, refused/reset connection, fetch rejection |
+| `PROVIDER_CREDENTIAL_MISSING` | terminal | No API key configured (the chain skips such bindings as a recoverable attempt) |
+| `AUTHENTICATION_FAILED` | terminal | HTTP 401: invalid or expired key |
+| `PERMISSION_DENIED` | terminal | HTTP 403: key lacks access |
+| `MODEL_NOT_FOUND` | terminal | HTTP 404 or unknown model/endpoint |
+| `INVALID_INPUT` | terminal | HTTP 400/422 or provider-side validation of the task input |
+| `UNSUPPORTED_TASK` | terminal | Provider does not support the requested `ProviderTaskType` |
+| `UNSUPPORTED_OPERATION` | terminal | e.g. `queryStatus` on SenseNova, or a provider without `queryStatus` |
+| `HTTP_ERROR` | terminal | Other non-retryable 4xx responses |
+| `CANCELLED` | terminal | Caller aborted via `AbortSignal` |
+| `RETRY_LIMIT_EXCEEDED` | terminal | Chain guardrail: `maxAttempts` reached |
+| `TASK_BUDGET_EXCEEDED` | terminal | Chain guardrail: `budgetPoints` would be exceeded |
+| `FAILED_REASON` | inherits last cause | Multiple chain tiers failed; original error is in `details.cause` |
+| `NO_AVAILABLE_PROVIDER` | terminal | Catalog has no matching enabled binding, or direct mode cannot pick a provider |
+| `PROVIDER_NOT_REGISTERED` | recovered as recoverable inside a chain | A binding names a provider that is not registered |
+| `UPSTREAM_RESPONSE_INVALID` | terminal | 2xx body is HTML, empty, `null`, non-JSON or missing required fields |
+| `PROVIDER_INVALID_OUTPUT` | terminal | Provider reported success but returned no usable media URL |
+| `REMOTE_FILE_ERROR` | terminal | Remote reference asset failed protocol/host/size validation or download |
+| `ARK_ERROR`, `WANX_ERROR`, `LLMS_BEST_ERROR`, `AGNES_ERROR`, `SENSENOVA_ERROR`, `MINIMAX_ERROR`, `PROVIDER_ERROR` | terminal | Provider-specific failure without a more specific classification |
+
+`ErrorCode`, `ProviderError`, `classifyUpstreamMessage`, `errorFromHttpStatus`, `toProviderError` and `upstreamFailure` are exported from `omniweave`.
+
+## HTTP mapping
+
+`HttpClient` maps non-2xx responses after extracting the upstream message (`error.message`, `message`, `reason` or `msg`):
+
+| Upstream response | Result |
+| --- | --- |
+| Message matches moderation/safety terms | `CONTENT_REJECTED` (terminal), any status |
+| Message matches `No available channel for model` | `MODEL_CHANNEL_UNAVAILABLE` (recoverable), any status |
+| Message matches quota/rate-limit terms | `QUOTA_EXCEEDED` (recoverable), any status |
+| Message matches timeout terms | `TIMEOUT` (recoverable), any status |
+| 400 / 422 | `INVALID_INPUT` (terminal) |
+| 401 | `AUTHENTICATION_FAILED` (terminal) |
+| 403 | `PERMISSION_DENIED` (terminal) |
+| 404 | `MODEL_NOT_FOUND` (terminal) |
+| 408 / 504 / 524 | `TIMEOUT` (recoverable) |
+| 429 | `QUOTA_EXCEEDED` (recoverable) |
+| 5xx | `PROVIDER_UNAVAILABLE` (recoverable) |
+| Other 4xx | `HTTP_ERROR` (terminal) |
+| 2xx with HTML, empty, `null`, invalid JSON or a primitive | `UPSTREAM_RESPONSE_INVALID` (terminal), never retried |
+
+Every bundled provider is tested against the same ten input classes: 400, 401, 403, 404, 429, 500, 503, timeout, content moderation and an HTML 200 page. See `tests/provider-error-cases.ts`.
+
+## Retry policy
+
+`HttpClient` (used by every bundled provider) retries only transient failures:
+
+- **Retried:** HTTP 5xx, 408, 429, `TIMEOUT`, `NETWORK_ERROR`, and errors explicitly opted in by a request's `retryOn` predicate (LLMS.BEST uses this for 400 `No available channel for model` responses).
+- **Not retried:** other 4xx responses, `CANCELLED`, and `LlmUpstreamResponseError` / `UPSTREAM_RESPONSE_INVALID` shape errors.
+- **Backoff:** `min(baseDelay * factor^attempt, maxDelay)` with bounded multiplicative jitter; defaults are `maxRetries: 3`, `baseDelay: 1000`, `maxDelay: 10000`, `factor: 2`, `jitter: 0.2`.
+- **Retry-After:** numeric seconds and HTTP-date values are honored; the server delay replaces computed backoff for that attempt.
+- **Timeouts:** each attempt uses an `AbortController` timer; an aborted caller signal stops immediately and is not retried.
+- **Opt-out:** pass `retry: { maxRetries: 0 }` to disable retries, or inject `sleep` in tests.
+
+## Upstream response diagnostics
+
+OpenAI-compatible gateways frequently answer misconfigured requests with an HTML landing page, an empty body or `null` at HTTP 200. Instead of crashing on `Cannot read properties of undefined`, `readUpstreamJson` throws `LlmUpstreamResponseError` with:
+
+- the HTTP status, content type, final URL and redirect status;
+- the first 80 bytes of the body, whitespace-normalized;
+- provider and model context.
+
+```text
+Upstream response error: expected JSON, got HTML (HTTP 200, content-type=text/html; charset=utf-8, URL=https://gateway.example/, provider=llms-best model=..., first 80 bytes=<!doctype html> ...)
+```
+
+When the body is valid JSON but a nested field is missing, `upstreamShapeError(payload, expectation, context, hint)` reuses the same snapshot so the error still contains the HTTP context.
+
+`LlmUpstreamResponseError` extends `ProviderError` and uses code `UPSTREAM_RESPONSE_INVALID` with `recoverability: "terminal"`. Exports: `LlmUpstreamResponseError`, `readUpstreamJson`, `upstreamShapeError`, `describeUpstreamResponse`, `bodySnippet`, `isUpstreamResponseError`, `UPSTREAM_BODY_PREVIEW_LIMIT`.
+
+## ProviderChain outcomes and guardrails
+
+`ProviderChain.process(task, { maxAttempts, budgetPoints, signal })` tries enabled catalog bindings in priority order for the task's logical model only (it never switches to a different logical model or `fallbackModels`).
+
+| Situation | Result |
+| --- | --- |
+| Binding has no API key | Recorded as failed with `PROVIDER_CREDENTIAL_MISSING`; chain continues. Skips do not count toward `maxAttempts`. |
+| Provider returns `recoverable` error | Recorded as failed; chain continues to the next binding. Failed attempts do not consume budget. |
+| Provider returns `terminal` error | Chain stops and returns that error; usage event `failed` is recorded. |
+| Next real call would exceed `maxAttempts` (or explicit `maxAttempts <= 0`) | `RETRY_LIMIT_EXCEEDED` (terminal); no further provider is called. |
+| Next attempt estimate would exceed `budgetPoints` | `TASK_BUDGET_EXCEEDED` (terminal); no provider is called. |
+| Provider accepts asynchronously | `providerTaskId` is returned as `provider:remoteId`; usage event `accepted` is recorded. |
+| Synchronous success | Output returned with video metadata (`providerName`, `providerTaskId: null`); usage event `succeeded` is recorded. |
+| Several tiers fail | `FAILED_REASON` with `details.cause` (last error) and `details.attempts`; recoverability mirrors the last cause. |
+| Exactly one tier failed | The original error code is preserved. |
+| No matching binding (when a catalog is configured) | `NO_AVAILABLE_PROVIDER` (terminal). |
+| Unregistered provider in a binding | Recorded as failed; chain continues to the next binding. |
+
+Each attempt entry contains `logicalModel`, `providerName`, `providerModel`, `status` (`failed`, `accepted`, `succeeded`), `tier` (1-based channel ordinal, including skipped bindings), `code`, `message`, `providerTaskId`, `recoverability` and `fallbackFrom` (`providerName`, `providerModel`, `code`, `reason` from the previous failed tier, or `null` for tier 1).
+
+### Usage events
+
+When `usageRecorder` is supplied, the chain calls `record(event)` and swallows recorder exceptions:
+
+```ts
+interface UsageEvent {
+  taskId: string | null;
+  model: string;
+  provider: string;
+  providerModel: string;
+  taskType: string;
+  resolution: string | null;
+  duration: number | null;
+  n: number;
+  unitPrice: number;
+  estimatedCost: number;
+  estimated: true;
+  status: 'accepted' | 'succeeded' | 'failed';
+  meta?: Record<string, unknown>;
+}
+```
+
+`unitPrice` comes from the catalog: resolution option cost, then model cost, then `getModelCost`, then `0`. The default cost calculator multiplies by `n` and by `ceil(duration / 5)` when `duration > 5`; pass `costCalculator` to the chain to change the formula. Host attribution (`userId`, `tenantId`, etc.) travels in `task.meta` and is copied to `event.meta`.
+
+`accepted` events are recorded when an asynchronous task is submitted. Hosts that settle usage after polling can record a terminal `succeeded` event once `runTask()` completes; see `examples/mock-quickstart.ts`.
+
+## Task runner terminal errors
+
+`runTask()` wraps submissions and polling:
+
+- returned `error` → `status: "FAILED"` with the same error;
+- thrown `ProviderError` during polling → retried while `recoverability === "recoverable"`, otherwise `FAILED`;
+- `AbortSignal` → best-effort `cancel()`, `status: "CANCELED"`, error code `CANCELLED`;
+- `timeoutMs` → best-effort `cancel()`, `status: "TIMED_OUT"`, error code `TIMEOUT`;
+- accepted task without `queryStatus` support → `UNSUPPORTED_OPERATION`.
+
+Errors thrown by an injected `sleep` function propagate to the caller unless the task was actually aborted or timed out; only abort-time rejections are converted into `CANCELED` / `TIMED_OUT`.
+
+## Related
+
+- [Providers](providers.md)
+- [Configuration](configuration.md)
+- [README](../README.md)
