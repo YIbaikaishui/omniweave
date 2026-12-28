@@ -5,6 +5,7 @@ import {
   classifyUpstreamMessage,
   defaultRecoverability,
   errorFromHttpStatus,
+  isProviderError,
   toProviderError,
   toProviderErrorInfo,
   upstreamFailure,
@@ -16,6 +17,7 @@ describe('errors: classification and conversion', () => {
     expect(defaultRecoverability(ErrorCode.TIMEOUT)).toBe('recoverable');
     expect(defaultRecoverability(ErrorCode.PROVIDER_UNAVAILABLE)).toBe('recoverable');
     expect(defaultRecoverability(ErrorCode.NETWORK_ERROR)).toBe('recoverable');
+    expect(defaultRecoverability(ErrorCode.PROVIDER_COOLDOWN)).toBe('recoverable');
     expect(defaultRecoverability(ErrorCode.CONTENT_REJECTED)).toBe('terminal');
     expect(defaultRecoverability(ErrorCode.MODEL_NOT_FOUND)).toBe('terminal');
     expect(defaultRecoverability(ErrorCode.INVALID_INPUT)).toBe('terminal');
@@ -75,18 +77,20 @@ describe('errors: classification and conversion', () => {
   });
 
   it('message semantics override generic 4xx codes', () => {
-    expect(
-      errorFromHttpStatus({ status: 400, message: 'content policy violation' }),
-    ).toMatchObject({ code: ErrorCode.CONTENT_REJECTED, recoverability: 'terminal' });
+    expect(errorFromHttpStatus({ status: 400, message: 'content policy violation' })).toMatchObject(
+      { code: ErrorCode.CONTENT_REJECTED, recoverability: 'terminal' },
+    );
     expect(
       errorFromHttpStatus({ status: 400, message: 'No available channel for model x' }),
     ).toMatchObject({ code: ErrorCode.MODEL_CHANNEL_UNAVAILABLE, recoverability: 'recoverable' });
-    expect(
-      errorFromHttpStatus({ status: 400, message: 'insufficient quota' }),
-    ).toMatchObject({ code: ErrorCode.QUOTA_EXCEEDED, recoverability: 'recoverable' });
-    expect(
-      errorFromHttpStatus({ status: 500, message: 'request timed out' }),
-    ).toMatchObject({ code: ErrorCode.TIMEOUT, recoverability: 'recoverable' });
+    expect(errorFromHttpStatus({ status: 400, message: 'insufficient quota' })).toMatchObject({
+      code: ErrorCode.QUOTA_EXCEEDED,
+      recoverability: 'recoverable',
+    });
+    expect(errorFromHttpStatus({ status: 500, message: 'request timed out' })).toMatchObject({
+      code: ErrorCode.TIMEOUT,
+      recoverability: 'recoverable',
+    });
   });
 
   it('missing message falls back to a status-based English message', () => {
@@ -126,7 +130,10 @@ describe('errors: classification and conversion', () => {
     });
     expect(toProviderError(original, { providerName: 'ark' })).toBe(original);
 
-    const enrichedWithModel = toProviderError(original, { providerName: 'ark', providerModel: 'm' });
+    const enrichedWithModel = toProviderError(original, {
+      providerName: 'ark',
+      providerModel: 'm',
+    });
     expect(enrichedWithModel).not.toBe(original);
     expect(enrichedWithModel.providerModel).toBe('m');
 
@@ -177,5 +184,139 @@ describe('errors: classification and conversion', () => {
       recoverability: 'terminal',
       providerTaskId: 'task-9',
     });
+  });
+});
+
+describe('errors: cross-copy ProviderError recognition', () => {
+  // Simulates a ProviderError thrown by another copy of omniweave loaded in the same
+  // process (ESM vs CJS, main vs testing entry, duplicate install). Constructed by
+  // hand on purpose: the test must not depend on `dist`.
+  function foreignProviderError(
+    overrides: Partial<{
+      code: string;
+      message: string;
+      recoverability: 'recoverable' | 'terminal';
+      providerName: string;
+      providerModel: string;
+      providerTaskId: string | null;
+      details: Record<string, unknown>;
+      status: number;
+      retryAfterMs: number;
+      messageKey: string;
+    }> = {},
+  ): Error {
+    const error = new Error(overrides.message ?? 'primary tier is down');
+    return Object.assign(error, {
+      name: 'ProviderError',
+      code: overrides.code ?? ErrorCode.PROVIDER_UNAVAILABLE,
+      recoverability: overrides.recoverability ?? 'recoverable',
+      ...(overrides.providerName !== undefined ? { providerName: overrides.providerName } : {}),
+      ...(overrides.providerModel !== undefined ? { providerModel: overrides.providerModel } : {}),
+      ...(overrides.providerTaskId !== undefined
+        ? { providerTaskId: overrides.providerTaskId }
+        : {}),
+      ...(overrides.details !== undefined ? { details: overrides.details } : {}),
+      ...(overrides.status !== undefined ? { status: overrides.status } : {}),
+      ...(overrides.retryAfterMs !== undefined ? { retryAfterMs: overrides.retryAfterMs } : {}),
+      ...(overrides.messageKey !== undefined ? { messageKey: overrides.messageKey } : {}),
+    });
+  }
+
+  it('isProviderError accepts local instances and well-formed foreign shapes', () => {
+    expect(isProviderError(new ProviderError(ErrorCode.TIMEOUT, 'slow'))).toBe(true);
+    expect(isProviderError(foreignProviderError())).toBe(true);
+    const terminal = foreignProviderError({
+      code: ErrorCode.CONTENT_REJECTED,
+      recoverability: 'terminal',
+    });
+    expect(isProviderError(terminal)).toBe(true);
+  });
+
+  it('isProviderError rejects incomplete, mistyped and unrelated objects', () => {
+    expect(isProviderError(new Error('plain'))).toBe(false);
+    expect(isProviderError({ name: 'ProviderError' })).toBe(false);
+    expect(isProviderError({ name: 'ProviderError', code: 'TIMEOUT' })).toBe(false);
+    expect(
+      isProviderError({ name: 'ProviderError', code: 'TIMEOUT', recoverability: 'maybe' }),
+    ).toBe(false);
+    expect(
+      isProviderError({ name: 'ProviderError', code: 'TIMEOUT', recoverability: 'recoverable' }),
+    ).toBe(false); // missing message
+    expect(
+      isProviderError({
+        name: 'TypeError',
+        code: 'TIMEOUT',
+        message: 'x',
+        recoverability: 'recoverable',
+      }),
+    ).toBe(false);
+    expect(isProviderError({ name: 'ProviderError', code: 42, recoverability: 'terminal' })).toBe(
+      false,
+    );
+    expect(isProviderError(null)).toBe(false);
+    expect(isProviderError('ProviderError')).toBe(false);
+  });
+
+  it('toProviderError rebuilds foreign errors with code, recoverability and metadata intact', () => {
+    const cause = new Error('root cause');
+    const foreign = Object.assign(foreignProviderError(), { cause });
+    const converted = toProviderError(foreign, { providerName: 'chain-context' });
+
+    expect(converted).toBeInstanceOf(ProviderError);
+    expect(converted).not.toBe(foreign);
+    expect(converted.toInfo()).toEqual({
+      code: ErrorCode.PROVIDER_UNAVAILABLE,
+      message: 'primary tier is down',
+      recoverability: 'recoverable',
+      providerName: 'chain-context',
+    });
+    expect(converted.cause).toBe(cause);
+  });
+
+  it('toProviderError copies foreign metadata and keeps terminal recoverability', () => {
+    const foreign = foreignProviderError({
+      code: 'VENDOR_SPECIAL',
+      message: 'vendor said no',
+      recoverability: 'terminal',
+      providerName: 'vendor',
+      providerModel: 'vendor-model',
+      providerTaskId: null,
+      details: { requestId: 'req-1' },
+      status: 418,
+      retryAfterMs: 2500,
+      messageKey: 'VENDOR_SAID_NO',
+    });
+
+    const converted = toProviderError(foreign);
+    // Written by hand, not the `defaultRecoverability(code)` table: the explicit flag wins.
+    expect(converted.toInfo()).toEqual({
+      code: 'VENDOR_SPECIAL',
+      message: 'vendor said no',
+      recoverability: 'terminal',
+      providerName: 'vendor',
+      providerModel: 'vendor-model',
+      providerTaskId: null,
+      details: { requestId: 'req-1' },
+      status: 418,
+      retryAfterMs: 2500,
+      messageKey: 'VENDOR_SAID_NO',
+    });
+  });
+
+  it('toProviderError keeps local instances unchanged and enriches missing context', () => {
+    const local = new ProviderError(ErrorCode.TIMEOUT, 'slow');
+    expect(toProviderError(local)).toBe(local);
+    const enriched = toProviderError(local, { providerName: 'ark' });
+    expect(enriched).not.toBe(local);
+    expect(enriched.providerName).toBe('ark');
+    expect(enriched.code).toBe(ErrorCode.TIMEOUT);
+  });
+
+  it('an incomplete look-alike still falls back to PROVIDER_ERROR', () => {
+    const lookAlike = { name: 'ProviderError', code: ErrorCode.PROVIDER_UNAVAILABLE };
+    expect(isProviderError(lookAlike)).toBe(false);
+    const converted = toProviderError(lookAlike);
+    expect(converted.code).toBe(ErrorCode.PROVIDER_ERROR);
+    expect(converted.recoverability).toBe('terminal');
   });
 });

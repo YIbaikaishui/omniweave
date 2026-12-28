@@ -30,6 +30,80 @@ export interface ProviderChainProcessOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Cross-task per-provider cooldown (off by default).
+ *
+ * After `failureThreshold` consecutive recoverable `process()` failures the
+ * provider is skipped for an exponentially growing window, so later tasks go
+ * straight to the backup tier. State is in-memory and per `ProviderChain`
+ * instance: it is not shared across worker threads or processes.
+ */
+export interface ProviderCooldownOptions {
+  /** Consecutive recoverable failures before the provider is cooled down (default 3). */
+  failureThreshold?: number;
+  /** First cooldown window in milliseconds (default 30 000). */
+  baseMs?: number;
+  /** Upper bound for the exponential cooldown window (default 600 000). */
+  maxMs?: number;
+  /** Multiplier applied to the window for each failure past the threshold (default 2). */
+  factor?: number;
+  /** Injectable clock, primarily for tests (default `Date.now`). */
+  now?: () => number;
+}
+
+/** Options for {@link ProviderChain.failover}: continue a task after a remote FAILED. */
+export interface ProviderFailoverOptions {
+  /**
+   * Attempts already recorded for this task (normally `result.attempts` from
+   * `process()`); used to skip the failed tier and to keep the ledger and
+   * budget continuous.
+   *
+   * When omitted, the failed binding is located by provider name. That is only
+   * accepted when the name appears exactly once in the resolved chain: with
+   * duplicate bindings (same provider, several models/routes) the chain returns
+   * `INVALID_INPUT` instead of guessing which tier to resume from or silently
+   * restarting with a fresh budget.
+   */
+  priorAttempts?: ProviderTaskAttempt[];
+  /** Error returned by `queryStatus()` for the failed task; preserved if no tier remains. */
+  failure?: ProviderErrorInfo;
+  /** Total real provider calls allowed for the whole task. */
+  maxAttempts?: number;
+  /** Total estimated budget for the whole task. */
+  budgetPoints?: number;
+  signal?: AbortSignal;
+}
+
+interface ResolvedCooldown {
+  failureThreshold: number;
+  baseMs: number;
+  maxMs: number;
+  factor: number;
+  now: () => number;
+}
+
+interface CooldownEntry {
+  failures: number;
+  until: number;
+}
+
+interface ChainResume {
+  priorAttempts: ProviderTaskAttempt[];
+  /** Number of leading bindings already visited for this task. */
+  skipBindings: number;
+  /** Real provider calls already made for this task (budget/attempt guardrail). */
+  attemptedCount: number;
+  /** Estimated cost already spent on accepted/succeeded tiers. */
+  estimatedSpent: number;
+  /** Origin of the failed tier that triggered the failover. */
+  fallbackFrom: ProviderFallbackOrigin | null;
+}
+
+type LocateResult =
+  | { kind: 'located'; skipBindings: number; fromLedger: boolean }
+  | { kind: 'missing' }
+  | { kind: 'ambiguous'; matchingBindings: number };
+
 export interface ProviderChainProcessResult extends TaskProcessResult {
   attempts: ProviderTaskAttempt[];
 }
@@ -52,6 +126,35 @@ export interface ProviderChainOptions {
    * provider collection contains exactly one provider, that provider is used.
    */
   defaultProvider?: string;
+  /**
+   * Cross-task per-provider cooldown. Omit to disable (default). Cooldown state is
+   * in-memory and per chain instance; it does not span processes or hosts.
+   */
+  cooldown?: ProviderCooldownOptions;
+}
+
+export const DEFAULT_COOLDOWN_FAILURE_THRESHOLD = 3;
+export const DEFAULT_COOLDOWN_BASE_MS = 30_000;
+export const DEFAULT_COOLDOWN_MAX_MS = 10 * 60_000;
+export const DEFAULT_COOLDOWN_FACTOR = 2;
+
+function positiveOr(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function resolveCooldownOptions(options: ProviderCooldownOptions): ResolvedCooldown {
+  const failureThreshold = Math.max(
+    1,
+    Math.floor(positiveOr(options.failureThreshold, DEFAULT_COOLDOWN_FAILURE_THRESHOLD)),
+  );
+  const baseMs = positiveOr(options.baseMs, DEFAULT_COOLDOWN_BASE_MS);
+  return {
+    failureThreshold,
+    baseMs,
+    maxMs: Math.max(baseMs, positiveOr(options.maxMs, DEFAULT_COOLDOWN_MAX_MS)),
+    factor: Math.max(1, positiveOr(options.factor, DEFAULT_COOLDOWN_FACTOR)),
+    now: options.now ?? Date.now,
+  };
 }
 
 /**
@@ -97,6 +200,8 @@ export class ProviderChain {
   private readonly usageRecorder?: UsageRecorder;
   private readonly costCalculator: CostCalculator;
   private readonly defaultProvider?: string;
+  private readonly cooldown?: ResolvedCooldown;
+  private readonly cooldownState = new Map<string, CooldownEntry>();
 
   constructor(options: ProviderChainOptions) {
     this.credentials = options.credentials;
@@ -104,6 +209,7 @@ export class ProviderChain {
     this.usageRecorder = options.usageRecorder;
     this.costCalculator = options.costCalculator ?? defaultCostCalculator;
     this.defaultProvider = options.defaultProvider;
+    this.cooldown = options.cooldown ? resolveCooldownOptions(options.cooldown) : undefined;
 
     const providers = options.providers;
     if (isProviderResolver(providers)) {
@@ -144,7 +250,158 @@ export class ProviderChain {
     task: ProviderTask,
     chainOptions: ProviderChainProcessOptions = {},
   ): Promise<ProviderChainProcessResult> {
-    const attempts: ProviderTaskAttempt[] = [];
+    return this.execute(task, chainOptions);
+  }
+
+  /**
+   * Continues a task whose remote work failed after acceptance, starting at the
+   * tier after the failed one. The failed tier is supplied through
+   * `options.priorAttempts` (normally the `attempts` returned by `process`).
+   *
+   * Only call this after `queryStatus()` reported a definite `FAILED`; a submit
+   * timeout or an unknown state must not be failed over, because the original
+   * task may still run and be billed.
+   */
+  async failover(
+    providerTaskId: string,
+    task: ProviderTask,
+    options: ProviderFailoverOptions = {},
+  ): Promise<ProviderChainProcessResult> {
+    const parsed = parseProviderTaskId(providerTaskId);
+    if (!parsed) {
+      return {
+        error: {
+          code: ErrorCode.INVALID_INPUT,
+          message: `Invalid provider task id "${providerTaskId}"; expected "provider:taskId"`,
+          recoverability: 'terminal',
+        },
+        attempts: [...(options.priorAttempts ?? [])],
+      };
+    }
+
+    const priorAttempts = options.priorAttempts ?? [];
+    const bindings = this.resolveBindings(task.model, task);
+    const located = this.locateFailedBinding(
+      priorAttempts,
+      bindings,
+      providerTaskId,
+      parsed.providerName,
+    );
+    if (located.kind === 'missing') {
+      return {
+        error: {
+          code: ErrorCode.NO_AVAILABLE_PROVIDER,
+          message: `Provider "${parsed.providerName}" is not part of the resolved chain for model "${task.model}"; cannot fail over`,
+          recoverability: 'terminal',
+        },
+        attempts: [...priorAttempts],
+      };
+    }
+    if (located.kind === 'ambiguous') {
+      return {
+        error: {
+          code: ErrorCode.INVALID_INPUT,
+          message:
+            `Cannot fail over task "${providerTaskId}": provider "${parsed.providerName}" appears ` +
+            `${located.matchingBindings} time(s) in the resolved chain for model "${task.model}" and no matching accepted attempt was found. ` +
+            'Pass the attempts returned by process() so the failed tier is unambiguous.',
+          recoverability: 'terminal',
+          details: {
+            providerName: parsed.providerName,
+            matchingBindings: located.matchingBindings,
+          },
+        },
+        attempts: [...priorAttempts],
+      };
+    }
+    if (!located.fromLedger && options.budgetPoints !== undefined) {
+      // Without the ledger the spend of the accepted tier is unknown; starting from
+      // zero would silently reset the task's budget.
+      return {
+        error: {
+          code: ErrorCode.INVALID_INPUT,
+          message:
+            `Cannot enforce budgetPoints=${options.budgetPoints} for failover of "${providerTaskId}" without priorAttempts: ` +
+            'the accepted tier may already have consumed budget. Pass the attempts returned by process(), or omit budgetPoints.',
+          recoverability: 'terminal',
+        },
+        attempts: [...priorAttempts],
+      };
+    }
+    const skipBindings = located.skipBindings;
+
+    const failedAttempt = this.findAcceptedAttempt(
+      priorAttempts,
+      providerTaskId,
+      parsed.providerName,
+    );
+    const failure = options.failure;
+    const logicalModel = failedAttempt?.logicalModel ?? task.model;
+    const providerName = failedAttempt?.providerName ?? parsed.providerName;
+    const providerModel = failedAttempt?.providerModel ?? failure?.providerModel ?? providerName;
+
+    // The accepted tier was already billed; record a failed event so hosts that
+    // settle usage by provider task id do not keep it as a success. This happens
+    // whether or not another tier remains.
+    this.recordUsage(task, logicalModel, providerName, providerModel, 'failed', providerTaskId);
+
+    if (skipBindings >= bindings.length) {
+      const error: ProviderErrorInfo =
+        priorAttempts.length > 1 && failure
+          ? {
+              code: ErrorCode.FAILED_REASON,
+              message: `No provider tier remains after tier ${priorAttempts.length} (${parsed.providerName}); task ${providerTaskId} failed remotely`,
+              recoverability: failure.recoverability,
+              details: {
+                cause: {
+                  code: failure.code,
+                  message: failure.message,
+                  providerName: failure.providerName ?? parsed.providerName,
+                  providerModel: failure.providerModel ?? null,
+                },
+                attempts: priorAttempts,
+              },
+            }
+          : (failure ?? {
+              code: ErrorCode.NO_AVAILABLE_PROVIDER,
+              message: `No provider tier remains after tier ${priorAttempts.length} (${parsed.providerName})`,
+              recoverability: 'terminal',
+            });
+      return { error, attempts: [...priorAttempts] };
+    }
+
+    const resume: ChainResume = {
+      priorAttempts: [...priorAttempts],
+      skipBindings,
+      attemptedCount: priorAttempts.filter(
+        (attempt) =>
+          attempt.code !== ErrorCode.PROVIDER_CREDENTIAL_MISSING &&
+          attempt.code !== ErrorCode.PROVIDER_COOLDOWN,
+      ).length,
+      estimatedSpent: priorAttempts.reduce(
+        (sum, attempt) =>
+          attempt.status === 'accepted' || attempt.status === 'succeeded'
+            ? sum + this.estimateAttemptCost(attempt.logicalModel, task)
+            : sum,
+        0,
+      ),
+      fallbackFrom: {
+        providerName,
+        providerModel,
+        code: failure?.code ?? failedAttempt?.code ?? ErrorCode.PROVIDER_ERROR,
+        reason: failure?.message ?? failedAttempt?.message ?? 'Remote task failed',
+      },
+    };
+
+    return this.execute(task, options, resume);
+  }
+
+  private async execute(
+    task: ProviderTask,
+    chainOptions: ProviderChainProcessOptions,
+    resume?: ChainResume,
+  ): Promise<ProviderChainProcessResult> {
+    const attempts: ProviderTaskAttempt[] = resume ? [...resume.priorAttempts] : [];
     const candidateModels = this.getCandidateModels(task);
     let lastError: ProviderErrorInfo | undefined;
 
@@ -162,24 +419,67 @@ export class ProviderChain {
           message: `Provider attempt limit reached (${Math.max(0, maxAttempts)}); stopping retries`,
           recoverability: 'terminal',
         },
-        attempts: [],
+        attempts,
       };
     }
     const budgetPoints = chainOptions.budgetPoints;
-    let attemptedCount = 0;
-    let estimatedSpent = 0;
-    let fallbackFrom: ProviderFallbackOrigin | null = null;
+    let attemptedCount = resume?.attemptedCount ?? 0;
+    let estimatedSpent = resume?.estimatedSpent ?? 0;
+    let fallbackFrom: ProviderFallbackOrigin | null = resume?.fallbackFrom ?? null;
+    const skipBindings = resume?.skipBindings ?? 0;
 
     for (const logicalModel of candidateModels) {
       const bindings = this.resolveBindings(logicalModel, task);
+      let bindingIndex = -1;
       for (const binding of bindings) {
+        bindingIndex += 1;
+        if (bindingIndex < skipBindings) continue;
         const providerModel = this.resolveProviderModel(binding, task);
         const options: ProviderProcessOptions = {
           providerName: binding.providerName,
           providerModel,
           ...(chainOptions.signal !== undefined ? { signal: chainOptions.signal } : {}),
         };
-        const tier = attempts.length + 1;
+        // 1-based binding ordinal. Equals `attempts.length + 1` on a fresh run (each
+        // binding adds one attempt) and stays correct when resuming after skipped
+        // bindings without a ledger.
+        const tier = bindingIndex + 1;
+
+        // Guard 0: cross-task cooldown. Like credential skips, cooled-down tiers
+        // are recorded but do not count toward `maxAttempts`.
+        const cooldownRemainingMs = this.cooldownRemainingMs(binding.providerName);
+        if (cooldownRemainingMs > 0) {
+          const error: ProviderErrorInfo = {
+            code: ErrorCode.PROVIDER_COOLDOWN,
+            message:
+              `Provider "${binding.providerName}" is cooling down after repeated failures` +
+              ` (${cooldownRemainingMs}ms remaining); skipping this binding`,
+            recoverability: 'recoverable',
+            providerName: binding.providerName,
+            providerModel,
+            retryAfterMs: cooldownRemainingMs,
+          };
+          attempts.push({
+            logicalModel,
+            providerName: binding.providerName,
+            providerModel,
+            status: 'failed',
+            code: error.code,
+            message: error.message,
+            providerTaskId: null,
+            recoverability: error.recoverability,
+            tier,
+            fallbackFrom,
+          });
+          fallbackFrom = {
+            providerName: binding.providerName,
+            providerModel,
+            code: error.code,
+            reason: error.message,
+          };
+          lastError = error;
+          continue;
+        }
 
         if (this.credentials && !this.hasCredentials(binding.providerName)) {
           const error: ProviderErrorInfo = {
@@ -265,6 +565,7 @@ export class ProviderChain {
             reason: error.message,
           };
           lastError = error;
+          this.recordProviderFailure(binding.providerName, error);
 
           if (error.recoverability !== 'recoverable') {
             this.recordUsage(task, logicalModel, binding.providerName, providerModel, 'failed');
@@ -274,6 +575,7 @@ export class ProviderChain {
           continue;
         }
         estimatedSpent += attemptCost;
+        this.recordProviderSuccess(binding.providerName);
 
         if (result.providerTaskId) {
           const providerTaskId = buildProviderTaskId(binding.providerName, result.providerTaskId);
@@ -286,7 +588,14 @@ export class ProviderChain {
             tier,
             fallbackFrom,
           });
-          this.recordUsage(task, logicalModel, binding.providerName, providerModel, 'accepted');
+          this.recordUsage(
+            task,
+            logicalModel,
+            binding.providerName,
+            providerModel,
+            'accepted',
+            providerTaskId,
+          );
           return { ...result, providerTaskId, attempts };
         }
 
@@ -349,10 +658,7 @@ export class ProviderChain {
    * Resolves and polls a provider task id returned by {@link process}.
    * Prefixed ids (`provider:remoteId`) are unpacked automatically.
    */
-  async queryStatus(
-    providerTaskId: string,
-    task?: ProviderTask,
-  ): Promise<ProviderTaskQueryResult> {
+  async queryStatus(providerTaskId: string, task?: ProviderTask): Promise<ProviderTaskQueryResult> {
     const parsed = parseProviderTaskId(providerTaskId);
     if (!parsed) {
       throw new ProviderError(
@@ -395,6 +701,90 @@ export class ProviderChain {
     } catch {
       return false;
     }
+  }
+
+  /** Milliseconds left on the provider's cooldown, or 0 when it may be called. */
+  private cooldownRemainingMs(providerName: string): number {
+    if (!this.cooldown) return 0;
+    const entry = this.cooldownState.get(providerName);
+    if (!entry) return 0;
+    const remaining = entry.until - this.cooldown.now();
+    return remaining > 0 ? remaining : 0;
+  }
+
+  /** Counts a recoverable call failure and starts a cooldown once the threshold is hit. */
+  private recordProviderFailure(providerName: string, error: ProviderErrorInfo): void {
+    if (!this.cooldown || error.recoverability !== 'recoverable') return;
+    const entry = this.cooldownState.get(providerName) ?? { failures: 0, until: 0 };
+    entry.failures += 1;
+    if (entry.failures >= this.cooldown.failureThreshold) {
+      const exponent = entry.failures - this.cooldown.failureThreshold;
+      const window = Math.min(
+        this.cooldown.baseMs * this.cooldown.factor ** exponent,
+        this.cooldown.maxMs,
+      );
+      entry.until = this.cooldown.now() + window;
+    }
+    this.cooldownState.set(providerName, entry);
+  }
+
+  /** Clears the failure streak (and any cooldown) after a call succeeds or is accepted. */
+  private recordProviderSuccess(providerName: string): void {
+    if (!this.cooldown) return;
+    this.cooldownState.delete(providerName);
+  }
+
+  /**
+   * Finds the position (count of bindings to skip) of the tier that accepted
+   * `providerTaskId`.
+   *
+   * With a matching `accepted` attempt the tier comes from the ledger and is
+   * authoritative (`fromLedger: true`). Without one, the provider name is used
+   * only when it appears exactly once in the chain; duplicated bindings are
+   * reported as `ambiguous` so callers can refuse instead of guessing.
+   */
+  private locateFailedBinding(
+    priorAttempts: ProviderTaskAttempt[],
+    bindings: ProviderBindingConfig[],
+    providerTaskId: string,
+    providerName: string,
+  ): LocateResult {
+    const acceptedIndex = priorAttempts.findIndex(
+      (attempt) => attempt.status === 'accepted' && attempt.providerTaskId === providerTaskId,
+    );
+    if (acceptedIndex >= 0) {
+      // `tier` is 1-based and counts skipped bindings too, so it is the binding index.
+      const tier = priorAttempts[acceptedIndex]?.tier;
+      const skipBindings =
+        tier !== undefined && tier > 0
+          ? Math.min(tier, bindings.length)
+          : Math.min(acceptedIndex + 1, bindings.length);
+      return { kind: 'located', skipBindings, fromLedger: true };
+    }
+    const matchingBindings = bindings.filter(
+      (binding) => binding.providerName === providerName,
+    ).length;
+    if (matchingBindings === 1) {
+      const providerIndex = bindings.findIndex((binding) => binding.providerName === providerName);
+      return { kind: 'located', skipBindings: providerIndex + 1, fromLedger: false };
+    }
+    if (matchingBindings === 0) return { kind: 'missing' };
+    return { kind: 'ambiguous', matchingBindings };
+  }
+
+  private findAcceptedAttempt(
+    priorAttempts: ProviderTaskAttempt[],
+    providerTaskId: string,
+    providerName: string,
+  ): ProviderTaskAttempt | undefined {
+    return (
+      priorAttempts.find(
+        (attempt) => attempt.status === 'accepted' && attempt.providerTaskId === providerTaskId,
+      ) ??
+      priorAttempts.find(
+        (attempt) => attempt.providerName === providerName && attempt.status === 'accepted',
+      )
+    );
   }
 
   private resolveBindings(logicalModel: string, task: ProviderTask): ProviderBindingConfig[] {
@@ -477,6 +867,7 @@ export class ProviderChain {
     providerName: string,
     providerModel: string,
     status: UsageStatus,
+    providerTaskId?: string,
   ): void {
     if (!this.usageRecorder) return;
     try {
@@ -503,6 +894,7 @@ export class ProviderChain {
         estimatedCost,
         estimated: true,
         status,
+        ...(providerTaskId !== undefined ? { providerTaskId } : {}),
         ...(task.meta !== undefined ? { meta: { ...task.meta } } : {}),
       });
     } catch {
@@ -554,9 +946,8 @@ export class ProviderChain {
 
   private buildBindingContext(task: ProviderTask): ProviderBindingMatchContext {
     const referenceImageCount = Array.isArray(task.input.imageUrls)
-      ? task.input.imageUrls.filter(
-          (url) => typeof url === 'string' && url.trim().length > 0,
-        ).length
+      ? task.input.imageUrls.filter((url) => typeof url === 'string' && url.trim().length > 0)
+          .length
       : 0;
     const llmsBestOptions = task.input.providerOptions?.llmsBest;
 
@@ -570,10 +961,10 @@ export class ProviderChain {
         typeof task.input.videoUrl === 'string' && task.input.videoUrl.trim().length > 0,
       hasReferenceAudio: Boolean(
         (typeof task.input.audioUrl === 'string' && task.input.audioUrl.trim().length > 0) ||
-          (typeof llmsBestOptions?.audioId === 'string' &&
-            llmsBestOptions.audioId.trim().length > 0) ||
-          (typeof llmsBestOptions?.voiceEngineId === 'string' &&
-            llmsBestOptions.voiceEngineId.trim().length > 0),
+        (typeof llmsBestOptions?.audioId === 'string' &&
+          llmsBestOptions.audioId.trim().length > 0) ||
+        (typeof llmsBestOptions?.voiceEngineId === 'string' &&
+          llmsBestOptions.voiceEngineId.trim().length > 0),
       ),
       hasSourceVideo:
         typeof task.input.sourceVideoUrl === 'string' &&

@@ -1,6 +1,6 @@
 {
   "name": "omniweave",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Provider-agnostic media generation orchestration for TypeScript: image, video and speech adapters with fallback chains, polling, budgets and usage accounting.",
   "keywords": [
     "ai",

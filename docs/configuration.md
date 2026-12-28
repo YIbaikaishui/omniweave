@@ -238,12 +238,49 @@ const chain = new ProviderChain({
   usageRecorder,                // optional
   costCalculator,               // optional
   defaultProvider,              // optional direct-mode provider
+  cooldown, // optional cross-task cooldown, off by default
 });
 ```
 
 `chain.process(task, { maxAttempts, budgetPoints, signal })` returns `{ output?, providerTaskId?, error?, attempts }`.
 
 `chain.queryStatus('provider:remoteId', task)` and `chain.cancel('provider:remoteId', task)` unpack prefixed task ids automatically.
+
+### Failover after a remote FAILED
+
+`chain.failover(providerTaskId, task, { priorAttempts, failure, maxAttempts, budgetPoints, signal })` continues a task after the provider accepted it and later reported `FAILED` during polling. It re-resolves the catalog bindings, skips the tier that accepted the task and everything before it, and appends new attempts with the next `tier`.
+
+- Pass the `attempts` from the original `process()` call as `priorAttempts`. Failover reuses them to locate the failed tier, keep tier numbering, and restore the budget already consumed by the accepted tier.
+- Without `priorAttempts` the failed binding is located by provider name, which is only accepted when that name appears exactly once in the resolved chain. Duplicate bindings (same provider with several models/routes) return `INVALID_INPUT` instead of guessing a tier, and passing `budgetPoints` without the ledger also returns `INVALID_INPUT` because the accepted tier's spend is unknown.
+- `maxAttempts` and `budgetPoints` are totals for the whole task, not per call. A primary that consumed the budget blocks the backup exactly as it would inside one `process()` call.
+- The original accepted attempt stays `accepted` in the ledger; the new attempt's `fallbackFrom` points at it with the remote error code.
+- Usage: the accepted event is followed by a `failed` event carrying the same `providerTaskId`, then the new tier's events. Hosts that settle per remote task id can close the failed row instead of billing it as a success.
+- With no next tier, the remote failure is returned directly (wrapped in `FAILED_REASON` when the task already had more than one attempt).
+
+`runTask(..., { failoverOnTaskFailure: true })` calls this for you on a definite `queryStatus() === 'FAILED'`. Submit errors, cancellation, timeouts and unknown states never fail over, because the original job may still be running. `maxTaskFailovers` defaults to `1`.
+
+**Risk:** if the upstream provider keeps running (or already queued) the job it reported as failed, failing over bills a second generation. Keep automatic failover off when predictable cost matters more than resilience.
+
+### Cross-task provider cooldown
+
+```ts
+const chain = new ProviderChain({
+  providers: registry,
+  catalog,
+  cooldown: {
+    failureThreshold: 3, // consecutive recoverable failures (default 3)
+    baseMs: 30_000, // first window (default 30 s)
+    maxMs: 600_000, // window cap (default 10 min)
+    factor: 2, // exponential multiplier (default 2)
+    now: Date.now, // injectable clock for tests
+  },
+});
+```
+
+- Only recoverable `process()` failures count. Terminal failures (moderation, bad credentials, invalid input) never cool a provider down.
+- A successful call or acceptance clears the provider's streak and any active cooldown.
+- While cooling down, the binding is recorded as failed with `PROVIDER_COOLDOWN` (`recoverable`, with `retryAfterMs`) and the chain continues to the next tier. Like missing-credential skips, cooldown skips consume neither `maxAttempts` nor budget.
+- State is in-memory per `ProviderChain` instance. Multiple processes, worker threads or hosts do not share it; give each process its own chain or accept independent cooldowns.
 
 ## Task runner
 
@@ -256,10 +293,18 @@ const result = await runTask(chain, task, {
   timeoutMs: 600_000,          // default 10 minutes; 0 or Infinity disables
   signal: abortController.signal,
   onUpdate: (update) => {},    // optional observer; exceptions are ignored
+  failoverOnTaskFailure: false, // default; opt in to retry a remote FAILED on the next tier
+  maxTaskFailovers: 1, // default
 });
 ```
 
-`runTask` accepts a provider, a chain or any `{ process, queryStatus?, cancel? }` object. `result.status` is `SUCCEEDED | FAILED | CANCELED | TIMED_OUT` with `providerTaskId`, `output`, `error`, `attempts` (when present) and `pollCount`. Options also support injectable `sleep`, `now`, `queryStatus` and `cancel`.
+`runTask` accepts a provider, a chain or any `{ process, queryStatus?, cancel?, failover? }` object. `result.status` is `SUCCEEDED | FAILED | CANCELED | TIMED_OUT` with `providerTaskId`, `output`, `error`, `attempts` (when present) and `pollCount`. Options also support injectable `sleep`, `now`, `queryStatus` and `cancel`.
+
+When you call `chain.failover()` yourself, always pass the `attempts` from the original `process()` result, plus the same `budgetPoints` / `maxAttempts` the task was started with. A direct call without that ledger can only resume by a unique provider name; ambiguous bindings and budget-aware failover are refused with `INVALID_INPUT` rather than guessed.
+
+On a failover, `attempts` is replaced by the chain's merged ledger, the poll interval resets to its initial value, and the original `timeoutMs` and `signal` keep applying. Progress observers see an extra `failover` phase before the new `accepted` phase.
+
+If the caller cancels or the deadline expires while the failover is submitting, `runTask()` returns `CANCELED` / `TIMED_OUT` immediately and cancels the old task id. A backup that accepts afterwards (late resolution) has its id canceled too, once, when it arrives; no further failover is attempted. Cancellation is best-effort: a provider that cannot revoke work may still run and bill it, and a backup that never returns an id cannot be canceled at all.
 
 ## NestJS adapter
 

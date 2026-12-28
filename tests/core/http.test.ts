@@ -368,6 +368,58 @@ describe('HttpClient: retry policy', () => {
   });
 });
 
+describe('HttpClient: foreign ProviderError copies', () => {
+  // Simulates an error thrown by another copy of omniweave (ESM/CJS, main vs testing
+  // entry, duplicate install) without importing dist.
+  function foreignProviderError(fields: Record<string, unknown> = {}): Error {
+    return Object.assign(new Error('primary tier is down'), {
+      name: 'ProviderError',
+      code: ErrorCode.PROVIDER_UNAVAILABLE,
+      recoverability: 'recoverable',
+      ...fields,
+    });
+  }
+
+  it('retries a foreign recoverable error with its own code', async () => {
+    const mock = createMockFetch([{ throwError: foreignProviderError() }, { body: { ok: true } }]);
+    const { delays, sleep } = sleepSpy();
+    const client = new HttpClient({
+      fetch: mock,
+      retry: { maxRetries: 1, baseDelay: 15, maxDelay: 15, jitter: 0 },
+      sleep,
+    });
+
+    await expect(
+      client.requestJson('https://api.example/x', { providerName: 'demo' }),
+    ).resolves.toEqual({ ok: true });
+    expect(mock.calls).toHaveLength(2);
+    expect(delays).toEqual([15]);
+  });
+
+  it('adopts a foreign ProviderError thrown by sleep and keeps its code', async () => {
+    const foreign = foreignProviderError({ code: 'VENDOR_THROTTLED', recoverability: 'terminal' });
+    const client = new HttpClient({
+      fetch: createMockFetch([{ status: 503, body: {} }]),
+      retry: { maxRetries: 1, baseDelay: 0, maxDelay: 0, jitter: 0 },
+      sleep: async () => {
+        throw foreign;
+      },
+    });
+
+    const error = await client
+      .requestJson('https://api.example/x', { providerName: 'demo', providerModel: 'm' })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ProviderError);
+    expect(error).not.toBe(foreign);
+    expect(error).toMatchObject({
+      code: 'VENDOR_THROTTLED',
+      recoverability: 'terminal',
+      providerName: 'demo',
+      providerModel: 'm',
+    });
+  });
+});
+
 describe('HTTP helpers', () => {
   afterEach(() => {
     vi.unstubAllGlobals();

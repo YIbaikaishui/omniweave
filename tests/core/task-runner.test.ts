@@ -4,6 +4,7 @@ import {
   DEFAULT_POLL_INTERVAL_MS,
   DEFAULT_TASK_TIMEOUT_MS,
   ErrorCode,
+  JsonModelCatalog,
   ProviderChain,
   ProviderError,
   defaultSleep,
@@ -49,7 +50,13 @@ describe('runTask: synchronous outcomes', () => {
     const provider = createMockProvider({
       name: 'failing',
       processResults: [
-        { error: { code: ErrorCode.CONTENT_REJECTED, message: 'blocked', recoverability: 'terminal' } },
+        {
+          error: {
+            code: ErrorCode.CONTENT_REJECTED,
+            message: 'blocked',
+            recoverability: 'terminal',
+          },
+        },
       ],
     });
     const updates: string[] = [];
@@ -132,7 +139,14 @@ describe('runTask: polling and backoff', () => {
     ]);
     expect(delays).toEqual([10, 20, 25]);
     expect(phases).toEqual(['accepted', 'polling', 'polling', 'polling', 'polling', 'succeeded']);
-    expect(statuses).toEqual(['PENDING', 'PENDING', 'RUNNING', 'RUNNING', 'SUCCEEDED', 'SUCCEEDED']);
+    expect(statuses).toEqual([
+      'PENDING',
+      'PENDING',
+      'RUNNING',
+      'RUNNING',
+      'SUCCEEDED',
+      'SUCCEEDED',
+    ]);
   });
 
   it('uses defaults when poll options are missing or invalid', async () => {
@@ -176,7 +190,11 @@ describe('runTask: polling and backoff', () => {
       statusSequence: [
         {
           status: 'FAILED',
-          error: { code: ErrorCode.CONTENT_REJECTED, message: 'blocked', recoverability: 'terminal' },
+          error: {
+            code: ErrorCode.CONTENT_REJECTED,
+            message: 'blocked',
+            recoverability: 'terminal',
+          },
         },
       ],
     });
@@ -296,7 +314,11 @@ describe('runTask: cancellation and timeout', () => {
       cancelResult: true,
     });
     const result = await runTask(
-      { ...provider, queryStatus: provider.queryStatus?.bind(provider), cancel: provider.cancel?.bind(provider) },
+      {
+        ...provider,
+        queryStatus: provider.queryStatus?.bind(provider),
+        cancel: provider.cancel?.bind(provider),
+      },
       baseTask,
       {
         pollIntervalMs: 60,
@@ -451,10 +473,14 @@ describe('runTask with ProviderChain', () => {
       catalog: createTestCatalog(),
     });
 
-    const result = await runTask(chain, videoTask({ input: { prompt: 'x', duration: 5, resolution: '720p' } }), {
-      pollIntervalMs: 1,
-      sleep: async () => undefined,
-    });
+    const result = await runTask(
+      chain,
+      videoTask({ input: { prompt: 'x', duration: 5, resolution: '720p' } }),
+      {
+        pollIntervalMs: 1,
+        sleep: async () => undefined,
+      },
+    );
 
     expect(result.status).toBe('SUCCEEDED');
     expect(result.providerTaskId).toBe('llms-best:remote-chain-1');
@@ -464,5 +490,397 @@ describe('runTask with ProviderChain', () => {
       'remote-chain-1',
       'remote-chain-1',
     ]);
+  });
+});
+
+describe('runTask: failover after a remote FAILED', () => {
+  function chainFor(
+    primary: ReturnType<typeof createMockProvider>,
+    backup: ReturnType<typeof createMockProvider>,
+  ): ProviderChain {
+    return new ProviderChain({
+      providers: { primary, backup },
+      credentials: createCredentials({
+        backup: { apiKey: 'backup-key', baseUrl: 'https://backup.example' },
+      }),
+      catalog: new JsonCatalogForFailover(),
+    });
+  }
+
+  // Two-tier catalog for VIDEO_GENERATION on the logical model `failover-video`.
+  class JsonCatalogForFailover extends JsonModelCatalog {
+    constructor() {
+      super({
+        models: [
+          {
+            id: 'failover-video',
+            cost: 12,
+            providerChain: [
+              {
+                providerName: 'primary',
+                providerModel: 'primary-model',
+                taskTypes: ['VIDEO_GENERATION'],
+                priority: 1,
+                enabled: true,
+              },
+              {
+                providerName: 'backup',
+                providerModel: 'backup-model',
+                taskTypes: ['VIDEO_GENERATION'],
+                priority: 2,
+                enabled: true,
+              },
+            ],
+          },
+        ],
+      });
+    }
+  }
+
+  const failoverTask = videoTask({
+    id: 'video-failover-1',
+    model: 'failover-video',
+    input: { prompt: 'a paper boat', duration: 5, resolution: '720p' },
+  });
+
+  const failedStatus: ProviderTaskQueryResult = {
+    status: 'FAILED',
+    error: {
+      code: ErrorCode.PROVIDER_UNAVAILABLE,
+      message: 'remote render died',
+      recoverability: 'terminal',
+    },
+  };
+
+  it('moves to the backup tier and reports two attempts', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-primary' }],
+      statusSequence: [failedStatus],
+    });
+    const backup = createMockProvider({
+      name: 'backup',
+      processResults: [{ providerTaskId: 'remote-backup' }],
+      statusSequence: [
+        {
+          status: 'SUCCEEDED',
+          output: { video: { url: 'https://cdn/backup.mp4', duration: 5, size: '720p' } },
+        },
+      ],
+    });
+    const chain = chainFor(primary, backup);
+
+    const result = await runTask(chain, failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+    });
+
+    expect(result.status).toBe('SUCCEEDED');
+    expect(result.providerTaskId).toBe('backup:remote-backup');
+    expect(result.output?.video?.url).toBe('https://cdn/backup.mp4');
+    expect(primary.calls.process).toHaveLength(1);
+    expect(backup.calls.process).toHaveLength(1);
+    expect(
+      result.attempts?.map((attempt) => [attempt.providerName, attempt.status, attempt.tier]),
+    ).toEqual([
+      ['primary', 'accepted', 1],
+      ['backup', 'accepted', 2],
+    ]);
+    expect(result.attempts?.[1]?.fallbackFrom?.providerName).toBe('primary');
+  });
+
+  it('is off by default and does not fail over submit errors, timeouts or cancellation', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-primary' }],
+      statusSequence: [failedStatus],
+    });
+    const backup = createMockProvider({
+      name: 'backup',
+      processResults: [{ providerTaskId: 'remote-backup' }],
+    });
+
+    // Default off.
+    const off = await runTask(chainFor(primary, backup), failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+    });
+    expect(off.status).toBe('FAILED');
+    expect(backup.calls.process).toHaveLength(0);
+
+    // Submit error, even with the switch on.
+    const rejected = createMockProvider({
+      name: 'primary',
+      processResults: [
+        {
+          error: {
+            code: ErrorCode.CONTENT_REJECTED,
+            message: 'blocked',
+            recoverability: 'terminal',
+          },
+        },
+      ],
+    });
+    const submitFailure = await runTask(chainFor(rejected, backup), failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+    });
+    expect(submitFailure.status).toBe('FAILED');
+    expect(backup.calls.process).toHaveLength(0);
+
+    // Timeout while the remote task is still running.
+    const slow = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-slow' }],
+      statusSequence: [{ status: 'RUNNING' }],
+    });
+    const timedOut = await runTask(chainFor(slow, backup), failoverTask, {
+      timeoutMs: 10,
+      pollIntervalMs: 20,
+      maxPollIntervalMs: 20,
+      failoverOnTaskFailure: true,
+    });
+    expect(timedOut.status).toBe('TIMED_OUT');
+    expect(backup.calls.process).toHaveLength(0);
+
+    // Explicit cancellation.
+    const controller = new AbortController();
+    const running = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-running' }],
+      statusSequence: [{ status: 'RUNNING' }],
+    });
+    const canceled = await runTask(chainFor(running, backup), failoverTask, {
+      pollIntervalMs: 30,
+      signal: controller.signal,
+      failoverOnTaskFailure: true,
+      onUpdate: (update) => {
+        if (update.phase === 'polling') controller.abort();
+      },
+    });
+    expect(canceled.status).toBe('CANCELED');
+    expect(backup.calls.process).toHaveLength(0);
+  });
+
+  it('honors maxTaskFailovers and survives a throwing failover hook', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-primary' }],
+      statusSequence: [failedStatus],
+    });
+    const backup = createMockProvider({
+      name: 'backup',
+      processResults: [{ providerTaskId: 'remote-backup' }],
+      statusSequence: [failedStatus],
+    });
+
+    const zero = await runTask(chainFor(primary, backup), failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+      maxTaskFailovers: 0,
+    });
+    expect(zero.status).toBe('FAILED');
+    expect(backup.calls.process).toHaveLength(0);
+
+    // One failover per call: primary FAILED -> backup FAILED -> stop.
+    const single = await runTask(chainFor(primary, backup), failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+    });
+    expect(single.status).toBe('FAILED');
+    expect(backup.calls.process).toHaveLength(1);
+    expect(single.attempts?.map((attempt) => attempt.status)).toEqual(['accepted', 'accepted']);
+
+    const throwing = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-primary' }],
+      statusSequence: [failedStatus],
+    });
+    const source: TaskRunnerSource = {
+      process: (task, options) => throwing.process(task, options),
+      queryStatus: (id, task) =>
+        throwing.queryStatus?.(id, task) ?? Promise.resolve({ status: 'FAILED' }),
+      failover: async () => {
+        throw new Error('failover exploded');
+      },
+    };
+    const failed = await runTask(source, failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+    });
+    expect(failed.status).toBe('FAILED');
+    expect(failed.error?.code).toBe(ErrorCode.PROVIDER_ERROR);
+  });
+
+  it('propagates the task budget across submit and failover', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-primary' }],
+      statusSequence: [failedStatus],
+    });
+    const backup = createMockProvider({
+      name: 'backup',
+      processResults: [{ providerTaskId: 'remote-backup' }],
+    });
+    const result = await runTask(chainFor(primary, backup), failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+      budgetPoints: 12,
+    });
+    // The primary already consumed the whole 12-point budget, so the backup tier is
+    // never called and the budget guardrail surfaces directly.
+    expect(result.status).toBe('FAILED');
+    expect(result.error?.code).toBe(ErrorCode.TASK_BUDGET_EXCEEDED);
+    expect(backup.calls.process).toHaveLength(0);
+  });
+});
+
+describe('runTask: cancellation during failover', () => {
+  const failoverTask = videoTask({
+    id: 'video-cancel-failover',
+    model: 'failover-video',
+    input: { prompt: 'a paper boat', duration: 5, resolution: '720p' },
+  });
+
+  const failedStatus: ProviderTaskQueryResult = {
+    status: 'FAILED',
+    error: {
+      code: ErrorCode.PROVIDER_UNAVAILABLE,
+      message: 'remote render died',
+      recoverability: 'terminal',
+    },
+  };
+
+  function catalog(): JsonModelCatalog {
+    return new JsonModelCatalog({
+      models: [
+        {
+          id: 'failover-video',
+          cost: 12,
+          providerChain: [
+            {
+              providerName: 'primary',
+              providerModel: 'primary-model',
+              taskTypes: ['VIDEO_GENERATION'],
+              priority: 1,
+              enabled: true,
+            },
+            {
+              providerName: 'backup',
+              providerModel: 'backup-model',
+              taskTypes: ['VIDEO_GENERATION'],
+              priority: 2,
+              enabled: true,
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  it('cancels a backup task id that arrives after the caller already canceled', async () => {
+    const cancelled: string[] = [];
+    let releaseBackup!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseBackup = resolve;
+    });
+    const primary: TaskRunnerSource = {
+      process: async () => ({ providerTaskId: 'primary:job-1' }),
+      queryStatus: async () => failedStatus,
+      cancel: async (id) => {
+        cancelled.push(id);
+        return true;
+      },
+    };
+    const backup: TaskRunnerSource = {
+      process: async () => {
+        await gate;
+        return { providerTaskId: 'backup:late-job' };
+      },
+      queryStatus: async () => ({ status: 'SUCCEEDED', output: {} }),
+      cancel: async (id) => {
+        cancelled.push(id);
+        return true;
+      },
+    };
+    const chain = new ProviderChain({
+      providers: { primary, backup },
+      credentials: createCredentials({
+        backup: { apiKey: 'backup-key', baseUrl: 'https://backup.example' },
+      }),
+      catalog: catalog(),
+    });
+    const controller = new AbortController();
+    const pending = runTask(chain, failoverTask, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+      signal: controller.signal,
+      onUpdate: (update) => {
+        if (update.phase === 'failover') setTimeout(() => controller.abort(), 0);
+      },
+    });
+
+    const result = await pending;
+    expect(result.status).toBe('CANCELED');
+    // The caller returns before the backup id exists, so only the old id is canceled.
+    expect(cancelled).toEqual(['primary:job-1']);
+
+    releaseBackup();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // Once the late backup id arrives it is canceled too, exactly once, and no
+    // further failover happens.
+    expect(cancelled).toEqual(['primary:job-1', 'backup:late-job']);
+  });
+
+  it('cancels a failover that resolves while a timeout is being enforced', async () => {
+    const cancelled: string[] = [];
+    const primary: TaskRunnerSource = {
+      process: async () => ({ providerTaskId: 'primary:job-2' }),
+      queryStatus: async () => failedStatus,
+      cancel: async (id) => {
+        cancelled.push(id);
+        return true;
+      },
+    };
+    const backup: TaskRunnerSource = {
+      process: () =>
+        new Promise((resolve) => {
+          // Resolves just after the timeout fires.
+          setTimeout(() => resolve({ providerTaskId: 'backup:late-job-2' }), 12);
+        }),
+      queryStatus: async () => ({ status: 'SUCCEEDED', output: {} }),
+      cancel: async (id) => {
+        cancelled.push(id);
+        return true;
+      },
+    };
+    const chain = new ProviderChain({
+      providers: { primary, backup },
+      credentials: createCredentials({
+        backup: { apiKey: 'backup-key', baseUrl: 'https://backup.example' },
+      }),
+      catalog: catalog(),
+    });
+
+    const result = await runTask(chain, failoverTask, {
+      timeoutMs: 10,
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+    });
+    expect(result.status).toBe('TIMED_OUT');
+    expect(result.error?.code).toBe(ErrorCode.TIMEOUT);
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(cancelled).toContain('primary:job-2');
+    expect(cancelled).toContain('backup:late-job-2');
+    expect(cancelled).toHaveLength(2);
   });
 });

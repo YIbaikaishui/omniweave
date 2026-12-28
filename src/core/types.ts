@@ -205,19 +205,12 @@ export interface ProviderTaskQueryResult {
 
 export interface AIProvider {
   process(task: ProviderTask, options?: ProviderProcessOptions): Promise<TaskProcessResult>;
-  queryStatus?(
-    providerTaskId: string,
-    task?: ProviderTask,
-  ): Promise<ProviderTaskQueryResult>;
+  queryStatus?(providerTaskId: string, task?: ProviderTask): Promise<ProviderTaskQueryResult>;
   cancel?(providerTaskId: string, task?: ProviderTask): Promise<boolean>;
 }
 
 export type ModelTaskType =
-  | 'IMAGE_GENERATION'
-  | 'IMAGE_TO_IMAGE'
-  | 'VIDEO_GENERATION'
-  | 'IMAGE_TO_VIDEO'
-  | 'VIDEO_TO_VIDEO';
+  'IMAGE_GENERATION' | 'IMAGE_TO_IMAGE' | 'VIDEO_GENERATION' | 'IMAGE_TO_VIDEO' | 'VIDEO_TO_VIDEO';
 
 export type ProviderBindingRouteMode =
   | 'text-to-video'
@@ -306,6 +299,12 @@ export interface UsageEvent {
   estimatedCost: number;
   estimated: boolean;
   status: UsageStatus;
+  /**
+   * Prefixed provider task id when the event is tied to one remote task
+   * (accepted events and the failed event written on failover). Lets hosts
+   * reconcile a failed remote task with the usage row it superseded.
+   */
+  providerTaskId?: string;
   meta?: Record<string, unknown>;
 }
 

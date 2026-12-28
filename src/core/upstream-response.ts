@@ -1,4 +1,4 @@
-import { ErrorCode, ProviderError } from './errors';
+import { ErrorCode, ProviderError, isProviderError } from './errors';
 
 export interface UpstreamResponseSnapshot {
   status: number;
@@ -225,6 +225,11 @@ export function upstreamShapeError(
   );
 }
 
+/**
+ * Narrows to an upstream-response error, including one thrown by another copy of
+ * omniweave loaded in the same process (recognized through
+ * {@link isProviderError} and the stable `UPSTREAM_RESPONSE_INVALID` code).
+ */
 export function isUpstreamResponseError(error: unknown): error is LlmUpstreamResponseError {
-  return error instanceof LlmUpstreamResponseError;
+  return isProviderError(error) && error.code === ErrorCode.UPSTREAM_RESPONSE_INVALID;
 }

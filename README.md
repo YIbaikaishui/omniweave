@@ -22,6 +22,7 @@ omniweave gives you one small TypeScript layer for all of it:
 - **Async lifecycle runner** — `runTask()` handles submit → exponential-backoff polling → terminal state, with `AbortSignal` cancellation, timeout, remote cancel and progress updates.
 - **Readable upstream diagnostics** — `readUpstreamJson` turns HTML 200 pages, empty bodies, `null` and `{}` into errors with status, content type, URL and the first 80 bytes.
 - **Zero runtime dependencies** — the core is framework-agnostic and uses only `fetch`, `FormData` and `AbortController`. No NestJS or vendor SDK required.
+- **Opt-in reliability extras** — a task the provider accepted and later failed can continue on the next tier (`failoverOnTaskFailure`), and a provider that keeps failing is skipped for a while across tasks (`cooldown`). Both are off by default; see [Reliability extras](#reliability-extras-off-by-default).
 - **Batteries included, optional** — six adapters, environment credentials, JSON model catalog, testing doubles (`omniweave/testing`) and an optional NestJS adapter (`omniweave/nest`).
 
 ## Architecture
@@ -60,6 +61,8 @@ npm install omniweave
 
 Requires **Node.js 18.18 or newer**. The core has **zero runtime dependencies**. `@nestjs/common` is an optional peer dependency, needed only when importing `omniweave/nest`.
 
+**Node-only:** the root entry imports `node:fs` statically (`src/core/model-catalog.ts`) to load catalog JSON files, so omniweave is meant for Node.js servers, workers and CLIs, not for browser or edge-runtime bundles. There is no browser build.
+
 ## 30-second quickstarts
 
 ### 1. Synchronous image generation
@@ -85,7 +88,7 @@ if (result.error) throw new Error(`${result.error.code}: ${result.error.message}
 console.log(result.output?.images);
 ```
 
-A complete runnable version is in [examples/quickstart-image.ts](examples/quickstart-image.ts).
+A complete runnable version is in [examples/quickstart-image.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/quickstart-image.ts).
 
 ### 2. Asynchronous video with a fallback chain and polling
 
@@ -146,9 +149,40 @@ if (result.status === 'SUCCEEDED') {
 }
 ```
 
-If the primary returns a recoverable error (for example HTTP 503), the chain automatically tries Ark, returns a prefixed `providerTaskId` (`ark:...`), and `runTask()` polls until completion. See [examples/quickstart-video-chain.ts](examples/quickstart-video-chain.ts) for a complete runnable version.
+If the primary returns a recoverable error (for example HTTP 503), the chain automatically tries Ark, returns a prefixed `providerTaskId` (`ark:...`), and `runTask()` polls until completion. See [examples/quickstart-video-chain.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/quickstart-video-chain.ts) for a complete runnable version.
 
-Prefer a JSON file? Use `new JsonModelCatalog('./models.json')` or pass `catalog: './models.json'` to `createClient()`. See [docs/configuration.md](docs/configuration.md).
+Prefer a JSON file? Use `new JsonModelCatalog('./models.json')` or pass `catalog: './models.json'` to `createClient()`. See [docs/configuration.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/configuration.md).
+
+### Reliability extras (off by default)
+
+Two optional behaviors cover failures that happen after the chain already returned. Both keep the public API compatible: `ProviderChain.process()` is unchanged and every new field is optional.
+
+**Fail over a task that failed remotely.** A provider can accept a job and fail minutes later during polling. Set `failoverOnTaskFailure` so `runTask()` hands that definite `FAILED` result to `ProviderChain.failover()`, which continues at the next catalog tier with the same task id, budget and `maxAttempts`, and appends the second attempt to the ledger:
+
+```ts
+const result = await client.run(task, {
+  pollIntervalMs: 3_000,
+  failoverOnTaskFailure: true, // default false
+  maxTaskFailovers: 1, // default 1; total task budget is shared
+});
+```
+
+- Only `queryStatus()` returning `FAILED` triggers it. Submit errors, cancellation, timeouts and unknown states never do: the original job may still be running and billed.
+- Canceling or timing out while the failover submits returns immediately and cancels the old task id; a backup id that arrives late is canceled once. Cancellation is best-effort, and an id that never arrives cannot be canceled.
+- The failed tier's usage is recorded again as `status: 'failed'` with the same `providerTaskId`, so hosts can reconcile instead of double-billing.
+- **Risk:** if the upstream already queued the failed job, a failover bills a second generation. Leave it off when that cost matters more than reliability, and read the [configuration notes](https://github.com/YIbaikaishui/omniweave/blob/main/docs/configuration.md#failover-after-a-remote-failed).
+
+**Cool down a failing provider.** Give the chain a `cooldown` so a provider that keeps failing recoverably is skipped for later tasks instead of being hit first every time:
+
+```ts
+const chain = new ProviderChain({
+  providers: registry,
+  catalog,
+  cooldown: { failureThreshold: 3, baseMs: 30_000, maxMs: 600_000 }, // off when omitted
+});
+```
+
+Cooldown writes a `PROVIDER_COOLDOWN` attempt (recoverable, does not consume `maxAttempts`) and moves on. State is in-memory per `ProviderChain` instance: it does not span processes or hosts.
 
 ### 3. Run the offline mock example (no API keys)
 
@@ -194,7 +228,7 @@ Inject `OMNIWEAVE_PROVIDER_CHAIN` or `OMNIWEAVE_PROVIDER_REGISTRY` where needed.
 | **SenseNova** | `sensenova` | Sync | — | — | Sync only | Throws `UNSUPPORTED_OPERATION` | Returns `false` | Synchronous image provider |
 | **MiniMax TTS** | `minimax` | — | — | T2A MP3 | Sync | — | — | Implements `AIProvider` for `TEXT_TO_SPEECH`; no streaming |
 
-All adapters share the same error contract, retry policy and diagnostics. Full details and provider-specific options live in [docs/providers.md](docs/providers.md).
+All adapters share the same error contract, retry policy and diagnostics. Full details and provider-specific options live in [docs/providers.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/providers.md).
 
 ## Configuration at a glance
 
@@ -223,7 +257,7 @@ const client = createClient({
 - **Catalog mode:** bindings are filtered by task type, enabled flag, resolution tier, route mode (first/last frame → reference → first frame) and reference capability, then sorted by `priority`.
 - **Task runner:** `runTask(source, task, { pollIntervalMs, maxPollIntervalMs, timeoutMs, signal, onUpdate })`.
 
-Complete schema, env table and routing rules: [docs/configuration.md](docs/configuration.md).
+Complete schema, env table and routing rules: [docs/configuration.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/configuration.md).
 
 ## Errors and recoverability
 
@@ -244,38 +278,61 @@ Every error has a stable `code`, an English `message` and `recoverability` (`rec
 | `UPSTREAM_RESPONSE_INVALID` | terminal | HTML 200, empty body, `null`, invalid JSON or missing fields |
 | `PROVIDER_INVALID_OUTPUT` | terminal | Success response without a usable media URL |
 | `RETRY_LIMIT_EXCEEDED` / `TASK_BUDGET_EXCEEDED` | terminal | Chain guardrails |
+| `PROVIDER_COOLDOWN` | recoverable | Optional cross-task cooldown skipped this binding |
 | `FAILED_REASON` | inherits last cause | Multiple tiers failed; see `details.cause` |
 | `NO_AVAILABLE_PROVIDER` | terminal | No matching enabled binding |
 
 Retries apply only to 5xx, 408, 429, network errors and timeouts (plus explicit opt-ins such as LLMS.BEST channel-unavailable 400s). Other 4xx, malformed 2xx bodies and caller aborts are never retried. `Retry-After` and bounded jitter are supported.
 
-Full tables, attempt ledger and usage event reference: [docs/errors.md](docs/errors.md).
+Full tables, attempt ledger and usage event reference: [docs/errors.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md).
+
+Errors thrown by a plugin that bundles its own copy of omniweave are still recognized: every `ProviderError` carries a process-wide brand, `isProviderError()` accepts a strict shape as a fallback, and `toProviderError()` rebuilds a local instance with the same code and `recoverability`. See [cross-copy errors](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md#errors-from-another-copy-of-omniweave).
 
 ## How it compares
 
-| | **omniweave** | **Vercel AI SDK** | **LiteLLM** |
+|  | **omniweave** | **Vercel AI SDK** (`ai` 7.1.21) | **LiteLLM** (`litellm` 1.115.1) |
 | --- | --- | --- | --- |
 | Form factor | TypeScript library, zero runtime deps | TypeScript library | Python gateway/proxy |
-| Media focus | Image, video and TTS with async task lifecycle | Broad; video is experimental | OpenAI-shaped endpoints incl. media |
-| Multi-provider fallback | Built-in, in-process, per-task budgets & attempts ledger | Community add-ons | Router-level fallback/cooldown |
+| Media focus | Image, video and TTS with async task lifecycle | Video generation is marked experimental (`experimental_generateVideo`) | OpenAI-shaped endpoints incl. media |
+| Multi-provider fallback | Built-in, in-process, per-task budgets & attempts ledger | `customProvider.fallbackProvider` is model-resolution fallback, not a per-task media chain | Router fallbacks after `num_retries`, capped by `max_fallbacks` (default 5; weighted peer failover is async-only) |
+| Failover after a remotely failed task | Opt-in in `runTask` (default off), continues at the next tier | Not described in the video page read | Not described as post-accept polling failover; creates that may already exist are sent once instead (since v1.113.0; video creates since v1.116.0) |
+| Cross-task provider cooldown | Opt-in, in-memory per process (default off) | Not described in the docs read | `allowed_fails` / `cooldown_time`; the routing page notes Redis for cooldown and usage tracking in production |
 | Submit → poll → cancel | First-class (`runTask`) | Not standardized for media | Handled by gateway/async clients |
 | Upstream diagnostics | HTML/empty/`null`/shape errors with status, content type, URL, 80-byte preview | Provider-specific errors | Logging/proxy layer |
 | NestJS | Optional `omniweave/nest` adapter | Not built in | Separate process |
 | Ecosystem & provider count | Focused (6 bundled + plugins) | Very large | Very large |
 
-Use omniweave when you want an embeddable TypeScript layer that treats media tasks, fallback, polling and cost guardrails as first-class concerns. Use the AI SDK for broad text/agent features, or LiteLLM when you want a shared network gateway across languages.
+Vendor cells above only state what these pages said when read on 2026-12-28 (browser session plus Node `fetch`): [LiteLLM routing](https://docs.litellm.ai/docs/routing), [LiteLLM fallbacks](https://docs.litellm.ai/docs/proxy/reliability), [AI SDK video generation](https://ai-sdk.dev/docs/ai-sdk-core/video-generation), [AI SDK provider management](https://ai-sdk.dev/docs/ai-sdk-core/provider-management). Versions were checked against PyPI (`litellm` 1.115.1) and npm (`ai` 7.1.21). "Not described" means those pages do not document the behavior; it does not mean the tool lacks it.
+
+### When to use it — and when not
+
+**Good fit**
+
+- NestJS or Node services that route one logical media model across several providers, with a per-task `budgetPoints` cap and a `usageRecorder` ledger.
+- Queue workers that need submit → poll → cancel with typed terminal states instead of string parsing.
+- Offline tests: deterministic provider and fetch doubles from `omniweave/testing`, no keys or network.
+
+**Not a good fit**
+
+- Text, chat and agent/tool streaming: use the [Vercel AI SDK](https://ai-sdk.dev/docs/ai-sdk-core/provider-management) and its language-model core.
+- A shared, cross-language gateway with Redis-backed quotas and cooldowns: use [LiteLLM](https://docs.litellm.ai/docs/routing).
+- A single vendor and no fallback: the vendor SDK is simpler; there is no chain to justify this abstraction.
+
+Smallest runnable paths: [examples/mock-quickstart.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/mock-quickstart.ts) (fallback + polling + usage, no keys), [examples/failover-and-cooldown.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/failover-and-cooldown.ts) and [examples/custom-provider-budget-usage.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/custom-provider-budget-usage.ts) (hand-written provider, `budgetPoints`, `usageRecorder`).
 
 ## Examples and documentation
 
-- [examples/mock-quickstart.ts](examples/mock-quickstart.ts) — offline fallback + polling + usage walkthrough
-- [examples/quickstart-image.ts](examples/quickstart-image.ts) — real synchronous image generation
-- [examples/quickstart-video-chain.ts](examples/quickstart-video-chain.ts) — real two-tier async video fallback chain
-- [docs/providers.md](docs/providers.md) — provider capabilities, options and caveats
-- [docs/errors.md](docs/errors.md) — error codes, retry rules, chain outcomes and usage events
-- [docs/configuration.md](docs/configuration.md) — credentials, catalog schema, routing, task runner and NestJS adapter
+- [examples/mock-quickstart.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/mock-quickstart.ts) — offline fallback + polling + usage walkthrough
+- [examples/quickstart-image.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/quickstart-image.ts) — real synchronous image generation
+- [examples/quickstart-video-chain.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/quickstart-video-chain.ts) — real two-tier async video fallback chain
+- [examples/failover-and-cooldown.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/failover-and-cooldown.ts) — offline walkthrough of remote-failure failover and cross-task cooldown
+- [examples/custom-provider-budget-usage.ts](https://github.com/YIbaikaishui/omniweave/blob/main/examples/custom-provider-budget-usage.ts) — hand-written provider with `budgetPoints` and `usageRecorder`
+- [docs/providers.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/providers.md) — provider capabilities, options and caveats
+- [docs/errors.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md) — error codes, retry rules, chain outcomes and usage events
+- [docs/configuration.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/configuration.md) — credentials, catalog schema, routing, task runner and NestJS adapter
 - [CHANGELOG.md](CHANGELOG.md) — release history
-- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and guidelines
-- [SECURITY.md](SECURITY.md) — vulnerability reporting and remote asset safety notes
+- [CONTRIBUTING.md](https://github.com/YIbaikaishui/omniweave/blob/main/CONTRIBUTING.md) — development workflow and guidelines
+- [SECURITY.md](https://github.com/YIbaikaishui/omniweave/blob/main/SECURITY.md) — vulnerability reporting and remote asset safety notes
 
 ## Trademarks and disclaimers
 

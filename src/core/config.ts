@@ -3,7 +3,11 @@ import { EnvCredentialProvider } from './credentials';
 import type { CredentialProvider } from './types';
 import type { FetchLike, SleepFn } from './http';
 import { JsonModelCatalog, type ModelCatalogConfig } from './model-catalog';
-import { ProviderChain, type ProviderChainProcessOptions, type ProviderChainProcessResult } from './provider-chain';
+import {
+  ProviderChain,
+  type ProviderChainProcessOptions,
+  type ProviderChainProcessResult,
+} from './provider-chain';
 import {
   BUILTIN_PROVIDER_NAMES,
   ProviderRegistry,
@@ -48,7 +52,10 @@ export interface OmniweaveConfig {
   defaultProvider?: string;
 }
 
-export interface ResolvedOmniweaveConfig extends Omit<OmniweaveConfig, 'catalog' | 'credentials' | 'builtins'> {
+export interface ResolvedOmniweaveConfig extends Omit<
+  OmniweaveConfig,
+  'catalog' | 'credentials' | 'builtins'
+> {
   credentials: CredentialProvider;
   catalog?: ModelCatalog;
   builtins: readonly BuiltinProviderName[] | false;
@@ -58,8 +65,7 @@ function isModelCatalog(value: unknown): value is ModelCatalog {
   return (
     value !== null &&
     typeof value === 'object' &&
-    typeof (value as { getModelProviderBindings?: unknown }).getModelProviderBindings ===
-      'function'
+    typeof (value as { getModelProviderBindings?: unknown }).getModelProviderBindings === 'function'
   );
 }
 
@@ -96,7 +102,6 @@ export type ClientRunOptions = RunTaskOptions & {
   maxAttempts?: number;
   budgetPoints?: number;
 };
-
 export interface OmniweaveClient {
   readonly config: ResolvedOmniweaveConfig;
   readonly registry: ProviderRegistry;
@@ -113,7 +118,9 @@ export interface OmniweaveClient {
 /**
  * Assembles a registry, fallback chain and task runner from a configuration object.
  */
-export function createClient(config: OmniweaveConfig | ResolvedOmniweaveConfig = {}): OmniweaveClient {
+export function createClient(
+  config: OmniweaveConfig | ResolvedOmniweaveConfig = {},
+): OmniweaveClient {
   const resolved: ResolvedOmniweaveConfig = defineConfig(config as OmniweaveConfig);
 
   const registry = new ProviderRegistry({
@@ -138,26 +145,24 @@ export function createClient(config: OmniweaveConfig | ResolvedOmniweaveConfig =
     ...(resolved.catalog !== undefined ? { catalog: resolved.catalog } : {}),
     ...(resolved.usageRecorder !== undefined ? { usageRecorder: resolved.usageRecorder } : {}),
     ...(resolved.costCalculator !== undefined ? { costCalculator: resolved.costCalculator } : {}),
-    ...(resolved.defaultProvider !== undefined ? { defaultProvider: resolved.defaultProvider } : {}),
+    ...(resolved.defaultProvider !== undefined
+      ? { defaultProvider: resolved.defaultProvider }
+      : {}),
   });
 
-  const run = (task: ProviderTask, options: ClientRunOptions = {}): Promise<RunTaskResult> => {
-    const { maxAttempts, budgetPoints, ...runnerOptions } = options;
-    return runTask(
+  const run = (task: ProviderTask, options: ClientRunOptions = {}): Promise<RunTaskResult> =>
+    runTask(
       {
-        process: (currentTask, processOptions) =>
-          chain.process(currentTask, {
-            ...processOptions,
-            ...(maxAttempts !== undefined ? { maxAttempts } : {}),
-            ...(budgetPoints !== undefined ? { budgetPoints } : {}),
-          }),
-        queryStatus: (providerTaskId, currentTask) => chain.queryStatus(providerTaskId, currentTask),
+        process: (currentTask, processOptions) => chain.process(currentTask, processOptions),
+        queryStatus: (providerTaskId, currentTask) =>
+          chain.queryStatus(providerTaskId, currentTask),
         cancel: (providerTaskId, currentTask) => chain.cancel(providerTaskId, currentTask),
+        failover: (providerTaskId, currentTask, failoverOptions) =>
+          chain.failover(providerTaskId, currentTask, failoverOptions),
       },
       task,
-      runnerOptions,
+      options,
     );
-  };
 
   return {
     config: resolved,

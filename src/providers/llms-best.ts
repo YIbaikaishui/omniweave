@@ -1,5 +1,11 @@
 import type { ModelCatalog, ProviderRuntimeOptions } from '../core/contracts';
-import { ErrorCode, ProviderError, toProviderError, upstreamFailure } from '../core/errors';
+import {
+  ErrorCode,
+  isProviderError,
+  ProviderError,
+  toProviderError,
+  upstreamFailure,
+} from '../core/errors';
 import type { ProviderRequestConfig } from './base';
 import { asRecord, readNumber, readString } from '../core/json';
 import { upstreamShapeError } from '../core/upstream-response';
@@ -1178,8 +1184,7 @@ export class LlmsBestProvider extends BaseProvider implements AIProvider {
     const message = error instanceof Error ? error.message : String(error);
     const model = providerModel?.trim() || task?.model || '';
     if (
-      (error instanceof ProviderError &&
-        error.code === ErrorCode.MODEL_CHANNEL_UNAVAILABLE) ||
+      (isProviderError(error) && error.code === ErrorCode.MODEL_CHANNEL_UNAVAILABLE) ||
       isChannelUnavailableMessage(message)
     ) {
       const kind = this.imageModels.has(model.trim()) ? 'image' : 'video';

@@ -1,6 +1,12 @@
-import { errorFromHttpStatus, ErrorCode, ProviderError } from './errors';
+import {
+  errorFromHttpStatus,
+  ErrorCode,
+  isProviderError,
+  ProviderError,
+  toProviderError,
+} from './errors';
 import { asRecord, readString, safeJsonParse } from './json';
-import { bodySnippet, LlmUpstreamResponseError, readUpstreamJson } from './upstream-response';
+import { bodySnippet, isUpstreamResponseError, readUpstreamJson } from './upstream-response';
 import { DEFAULT_RETRY, type RetryConfig } from './types';
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -206,7 +212,7 @@ export class HttpClient {
       try {
         return await this.executeOnce<T>(url, method, config, timeoutMs);
       } catch (rawError) {
-        if (rawError instanceof LlmUpstreamResponseError) {
+        if (isUpstreamResponseError(rawError)) {
           throw rawError;
         }
 
@@ -219,15 +225,16 @@ export class HttpClient {
           });
         }
 
-        const error =
-          rawError instanceof ProviderError
-            ? rawError
-            : new ProviderError(ErrorCode.NETWORK_ERROR, errorMessage(rawError), {
-                recoverability: 'recoverable',
-                providerName: config.providerName,
-                providerModel: config.providerModel,
-                cause: rawError,
-              });
+        // A ProviderError, or an equivalent error from another omniweave copy:
+        // rebuild it locally so the original code/recoverability and retry decision survive.
+        const error = isProviderError(rawError)
+          ? toProviderError(rawError, providerContext)
+          : new ProviderError(ErrorCode.NETWORK_ERROR, errorMessage(rawError), {
+              recoverability: 'recoverable',
+              providerName: config.providerName,
+              providerModel: config.providerModel,
+              cause: rawError,
+            });
 
         lastError = error;
         const canRetryByRule = isDefaultRetryable(error) || Boolean(config.retryOn?.(error));
@@ -243,7 +250,7 @@ export class HttpClient {
         try {
           await this.sleepFn(delayMs, config.signal);
         } catch (sleepError) {
-          if (sleepError instanceof ProviderError) throw sleepError;
+          if (isProviderError(sleepError)) throw toProviderError(sleepError, providerContext);
           throw new ProviderError(
             ErrorCode.CANCELLED,
             'Request canceled by caller',
@@ -394,8 +401,8 @@ export class HttpClient {
         readPromise.catch(() => undefined);
         return await Promise.race([readPromise, abortPromise]);
       } catch (rawError) {
-        if (rawError instanceof LlmUpstreamResponseError) throw rawError;
-        if (rawError instanceof ProviderError) throw rawError;
+        if (isUpstreamResponseError(rawError)) throw rawError;
+        if (isProviderError(rawError)) throw rawError;
         if (timedOut) {
           throw new ProviderError(
             ErrorCode.TIMEOUT,

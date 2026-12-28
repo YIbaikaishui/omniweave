@@ -14,6 +14,8 @@ import type {
 export const DEFAULT_POLL_INTERVAL_MS = 1_000;
 export const DEFAULT_MAX_POLL_INTERVAL_MS = 15_000;
 export const DEFAULT_TASK_TIMEOUT_MS = 10 * 60_000;
+/** Default number of automatic failovers per `runTask()` call. */
+export const DEFAULT_MAX_TASK_FAILOVERS = 1;
 
 export interface TaskRunnerProcessOptions extends ProviderProcessOptions {
   maxAttempts?: number;
@@ -26,20 +28,31 @@ export interface TaskRunnerSource {
     task: ProviderTask,
     options?: TaskRunnerProcessOptions,
   ): Promise<TaskProcessResult & { attempts?: ProviderTaskAttempt[] }>;
-  queryStatus?(
-    providerTaskId: string,
-    task?: ProviderTask,
-  ): Promise<ProviderTaskQueryResult>;
+  queryStatus?(providerTaskId: string, task?: ProviderTask): Promise<ProviderTaskQueryResult>;
   cancel?(providerTaskId: string, task?: ProviderTask): Promise<boolean>;
+  /**
+   * Optional: continue a task whose remote work reported `FAILED`, starting at the
+   * next backup tier. Only consulted when `RunTaskOptions.failoverOnTaskFailure`
+   * is enabled. `ProviderChain.failover` implements this contract.
+   */
+  failover?(
+    providerTaskId: string,
+    task: ProviderTask,
+    options?: TaskRunnerFailoverOptions,
+  ): Promise<TaskProcessResult & { attempts?: ProviderTaskAttempt[] }>;
+}
+
+/** Options passed from {@link runTask} to {@link TaskRunnerSource.failover}. */
+export interface TaskRunnerFailoverOptions {
+  priorAttempts?: ProviderTaskAttempt[];
+  failure?: ProviderErrorInfo;
+  maxAttempts?: number;
+  budgetPoints?: number;
+  signal?: AbortSignal;
 }
 
 export type RunTaskPhase =
-  | 'accepted'
-  | 'polling'
-  | 'succeeded'
-  | 'failed'
-  | 'canceled'
-  | 'timed_out';
+  'accepted' | 'polling' | 'failover' | 'succeeded' | 'failed' | 'canceled' | 'timed_out';
 
 export interface RunTaskUpdate {
   phase: RunTaskPhase;
@@ -78,12 +91,22 @@ export interface RunTaskOptions {
   /** Injectable monotonic clock, primarily for tests. */
   now?: () => number;
   /** Optional query override (receives the provider task id returned by `process`). */
-  queryStatus?: (
-    providerTaskId: string,
-    task?: ProviderTask,
-  ) => Promise<ProviderTaskQueryResult>;
+  queryStatus?: (providerTaskId: string, task?: ProviderTask) => Promise<ProviderTaskQueryResult>;
   /** Optional cancel override. */
   cancel?: (providerTaskId: string, task?: ProviderTask) => Promise<boolean>;
+  /**
+   * When `true`, a task that was accepted and later reported `FAILED` by
+   * `queryStatus()` is handed to `source.failover` to run on the next backup tier
+   * (default `false`). Submit errors, cancellation, timeouts and unknown states
+   * never trigger a failover, because the original task may still be billed.
+   */
+  failoverOnTaskFailure?: boolean;
+  /** Maximum automatic failovers per `runTask()` call (default 1). */
+  maxTaskFailovers?: number;
+  /** Forwarded to the chain's per-task call limit across submit and failover. */
+  maxAttempts?: number;
+  /** Forwarded to the chain's per-task budget across submit and failover. */
+  budgetPoints?: number;
 }
 
 function positiveNumber(value: number | undefined, fallback: number): number {
@@ -179,25 +202,38 @@ export async function runTask(
   let providerTaskId: string | undefined;
   let attempts: ProviderTaskAttempt[] | undefined;
   let pollCount = 0;
+  let failoverCount = 0;
+  const requestedMaxFailovers = options.maxTaskFailovers;
+  const maxTaskFailovers =
+    requestedMaxFailovers === undefined || !Number.isFinite(requestedMaxFailovers)
+      ? DEFAULT_MAX_TASK_FAILOVERS
+      : Math.max(0, Math.floor(requestedMaxFailovers));
 
-  const cancelRemote = async (): Promise<void> => {
-    if (!providerTaskId) return;
+  const cancelledProviderTaskIds = new Set<string>();
+
+  /**
+   * Best-effort cancellation of one remote task id. Hosts must not assume the
+   * upstream can always revoke work; failures are swallowed. Ids are cancelled
+   * at most once, so a failover that returns late does not double-cancel.
+   */
+  const cancelProviderTask = async (id: string | undefined): Promise<void> => {
+    if (!id || cancelledProviderTaskIds.has(id)) return;
+    cancelledProviderTaskIds.add(id);
     const cancelFn = options.cancel ?? source.cancel?.bind(source);
     if (!cancelFn) return;
     try {
-      await cancelFn(providerTaskId, task);
+      await cancelFn(id, task);
     } catch {
       // Best-effort only.
     }
   };
 
+  const cancelRemote = (): Promise<void> => cancelProviderTask(providerTaskId);
+
   const finishAborted = async (): Promise<RunTaskResult> => {
     await cancelRemote();
     if (abortKind === 'timed_out') {
-      const error = errorInfo(
-        ErrorCode.TIMEOUT,
-        `Task timed out after ${timeoutMs}ms`,
-      );
+      const error = errorInfo(ErrorCode.TIMEOUT, `Task timed out after ${timeoutMs}ms`);
       emit({
         phase: 'timed_out',
         ...(providerTaskId !== undefined ? { providerTaskId } : {}),
@@ -234,7 +270,11 @@ export async function runTask(
     let processResult: TaskProcessResult & { attempts?: ProviderTaskAttempt[] };
     try {
       processResult = await raceWithAbort(
-        source.process(task, { signal: controller.signal }),
+        source.process(task, {
+          signal: controller.signal,
+          ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+          ...(options.budgetPoints !== undefined ? { budgetPoints: options.budgetPoints } : {}),
+        }),
         controller.signal,
       );
     } catch (error) {
@@ -290,8 +330,7 @@ export async function runTask(
     });
 
     const queryFn =
-      options.queryStatus ??
-      (source.queryStatus ? source.queryStatus.bind(source) : undefined);
+      options.queryStatus ?? (source.queryStatus ? source.queryStatus.bind(source) : undefined);
     if (!queryFn) {
       const error = errorInfo(
         ErrorCode.UNSUPPORTED_OPERATION,
@@ -393,8 +432,106 @@ export async function runTask(
 
       if (queryResult.status === 'FAILED') {
         const error =
-          queryResult.error ??
-          errorInfo(ErrorCode.PROVIDER_ERROR, 'Provider task failed');
+          queryResult.error ?? errorInfo(ErrorCode.PROVIDER_ERROR, 'Provider task failed');
+
+        // P0: a task the provider accepted and then reported FAILED can be moved to
+        // the next backup tier. Only this definite FAILED path qualifies: submit
+        // errors, cancellation, timeouts and unknown states keep the original task,
+        // which may still be running and billed upstream.
+        const failoverFn =
+          options.failoverOnTaskFailure && failoverCount < maxTaskFailovers
+            ? source.failover?.bind(source)
+            : undefined;
+        if (failoverFn) {
+          failoverCount += 1;
+          const failedProviderTaskId: string = providerTaskId ?? '';
+          emit({
+            phase: 'failover',
+            status: 'FAILED',
+            providerTaskId: failedProviderTaskId,
+            error,
+            ...(attempts !== undefined ? { attempts } : {}),
+            pollCount,
+          });
+
+          let failoverResult:
+            (TaskProcessResult & { attempts?: ProviderTaskAttempt[] }) | undefined;
+          const trackLateResult = (
+            late: TaskProcessResult & { attempts?: ProviderTaskAttempt[] },
+          ): void => {
+            // The caller already got CANCELED/TIMED_OUT; if the backup accepted the
+            // job anyway, cancel it so it does not keep running and billing.
+            if (late.providerTaskId) void cancelProviderTask(late.providerTaskId);
+          };
+          try {
+            const failoverPromise = failoverFn(failedProviderTaskId, task, {
+              ...(attempts !== undefined ? { priorAttempts: attempts } : {}),
+              failure: error,
+              ...(options.maxAttempts !== undefined ? { maxAttempts: options.maxAttempts } : {}),
+              ...(options.budgetPoints !== undefined ? { budgetPoints: options.budgetPoints } : {}),
+              signal: controller.signal,
+            });
+            void failoverPromise.then(trackLateResult, () => undefined);
+            failoverResult = await raceWithAbort(failoverPromise, controller.signal);
+          } catch (failoverError) {
+            if (abortKind) return await finishAborted();
+            failoverResult = {
+              error: toProviderErrorInfo(failoverError, {
+                fallbackCode: ErrorCode.PROVIDER_ERROR,
+                fallbackRecoverability: 'terminal',
+              }),
+            };
+          }
+
+          if (abortKind) return await finishAborted();
+          if (failoverResult.attempts !== undefined) attempts = failoverResult.attempts;
+
+          if (failoverResult.error) {
+            emit({
+              phase: 'failed',
+              status: 'FAILED',
+              providerTaskId: failedProviderTaskId,
+              error: failoverResult.error,
+              ...(attempts !== undefined ? { attempts } : {}),
+              pollCount,
+            });
+            return {
+              status: 'FAILED',
+              providerTaskId: failedProviderTaskId,
+              error: failoverResult.error,
+              ...(attempts !== undefined ? { attempts } : {}),
+              pollCount,
+            };
+          }
+
+          if (!failoverResult.providerTaskId) {
+            emit({
+              phase: 'succeeded',
+              status: 'SUCCEEDED',
+              ...(failoverResult.output !== undefined ? { output: failoverResult.output } : {}),
+              ...(attempts !== undefined ? { attempts } : {}),
+              pollCount,
+            });
+            return {
+              status: 'SUCCEEDED',
+              ...(failoverResult.output !== undefined ? { output: failoverResult.output } : {}),
+              ...(attempts !== undefined ? { attempts } : {}),
+              pollCount,
+            };
+          }
+
+          providerTaskId = failoverResult.providerTaskId;
+          interval = pollIntervalMs;
+          emit({
+            phase: 'accepted',
+            status: 'PENDING',
+            providerTaskId,
+            ...(attempts !== undefined ? { attempts } : {}),
+            pollCount,
+          });
+          continue;
+        }
+
         emit({
           phase: 'failed',
           status: 'FAILED',
@@ -414,8 +551,7 @@ export async function runTask(
 
       if (queryResult.status === 'CANCELED') {
         const error =
-          queryResult.error ??
-          errorInfo(ErrorCode.CANCELLED, 'Provider task was canceled');
+          queryResult.error ?? errorInfo(ErrorCode.CANCELLED, 'Provider task was canceled');
         emit({
           phase: 'canceled',
           status: 'CANCELED',

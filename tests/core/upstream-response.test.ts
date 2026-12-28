@@ -137,7 +137,12 @@ describe('upstream response diagnostics', () => {
     });
     expect(payload.output.task_id).toBe('abc');
 
-    const shapeError = upstreamShapeError(payload, 'task response', { providerName: 'wanx' }, 'missing x');
+    const shapeError = upstreamShapeError(
+      payload,
+      'task response',
+      { providerName: 'wanx' },
+      'missing x',
+    );
     expect(shapeError).toBeInstanceOf(LlmUpstreamResponseError);
     expect(shapeError.message).toContain('HTTP 200');
     expect(shapeError.message).toContain('first 80 bytes=');
@@ -157,7 +162,10 @@ describe('upstream response diagnostics', () => {
       ['{broken', 'application/json'],
       ['true', 'application/json'],
     ] as const) {
-      const response = new Response(body, { status: 200, headers: { 'content-type': contentType } });
+      const response = new Response(body, {
+        status: 200,
+        headers: { 'content-type': contentType },
+      });
       const error = await readUpstreamJson(response, { providerName: 'demo' }).catch(
         (caught: unknown) => caught,
       );
@@ -167,6 +175,21 @@ describe('upstream response diagnostics', () => {
       expect(readable.message).toContain('HTTP 200');
       expect(readable.contentType).toBe(contentType);
     }
+  });
+
+  it('isUpstreamResponseError also recognizes a foreign copy by code and shape', () => {
+    const foreign = Object.assign(new Error('upstream copy'), {
+      name: 'LlmUpstreamResponseError',
+      code: ErrorCode.UPSTREAM_RESPONSE_INVALID,
+      recoverability: 'terminal',
+    });
+    expect(isUpstreamResponseError(foreign)).toBe(true);
+    const otherCode = Object.assign(new Error('x'), {
+      name: 'ProviderError',
+      code: ErrorCode.TIMEOUT,
+      recoverability: 'recoverable',
+    });
+    expect(isUpstreamResponseError(otherCode)).toBe(false);
   });
 
   it('isUpstreamResponseError narrows only LlmUpstreamResponseError values', () => {

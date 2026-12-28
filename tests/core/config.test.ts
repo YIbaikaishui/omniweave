@@ -155,6 +155,81 @@ describe('createClient', () => {
     expect(events[0]?.estimatedCost).toBe(5);
   });
 
+  it('fails a remote FAILED task over to the backup tier when enabled on run()', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [{ providerTaskId: 'remote-primary' }],
+      statusSequence: [
+        {
+          status: 'FAILED',
+          error: {
+            code: 'PROVIDER_UNAVAILABLE',
+            message: 'remote died',
+            recoverability: 'terminal',
+          },
+        },
+      ],
+    });
+    const backup = createMockProvider({
+      name: 'backup',
+      processResults: [{ providerTaskId: 'remote-backup' }],
+      statusSequence: [
+        {
+          status: 'SUCCEEDED',
+          output: { video: { url: 'https://cdn/backup.mp4', duration: 5, size: '720p' } },
+        },
+      ],
+    });
+    const client = createClient({
+      builtins: false,
+      providers: { primary, backup },
+      credentials: createCredentials({
+        backup: { apiKey: 'backup-key', baseUrl: 'https://backup.example' },
+      }),
+      catalog: {
+        models: [
+          {
+            id: 'failover-model',
+            cost: 12,
+            providerChain: [
+              {
+                providerName: 'primary',
+                providerModel: 'p',
+                taskTypes: ['VIDEO_GENERATION'],
+                priority: 1,
+                enabled: true,
+              },
+              {
+                providerName: 'backup',
+                providerModel: 'b',
+                taskTypes: ['VIDEO_GENERATION'],
+                priority: 2,
+                enabled: true,
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const task = videoTask({
+      model: 'failover-model',
+      input: { prompt: 'x', duration: 5, resolution: '720p' },
+    });
+
+    const off = await client.run(task, { pollIntervalMs: 1, sleep: async () => undefined });
+    expect(off.status).toBe('FAILED');
+    expect(backup.calls.process).toHaveLength(0);
+
+    const on = await client.run(task, {
+      pollIntervalMs: 1,
+      sleep: async () => undefined,
+      failoverOnTaskFailure: true,
+    });
+    expect(on.status).toBe('SUCCEEDED');
+    expect(on.providerTaskId).toBe('backup:remote-backup');
+    expect(backup.calls.process).toHaveLength(1);
+  });
+
   it('supports plugin-registered providers created with defineProvider', async () => {
     const client = createClient({
       credentials: createCredentials({ echo: { apiKey: 'echo-key' } }),

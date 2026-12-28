@@ -34,6 +34,7 @@ export const ErrorCode = {
   SENSENOVA_ERROR: 'SENSENOVA_ERROR',
   MINIMAX_ERROR: 'MINIMAX_ERROR',
   PROVIDER_ERROR: 'PROVIDER_ERROR',
+  PROVIDER_COOLDOWN: 'PROVIDER_COOLDOWN',
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -56,12 +57,29 @@ const RECOVERABLE_CODES: ReadonlySet<string> = new Set<string>([
   ErrorCode.MODEL_CHANNEL_UNAVAILABLE,
   ErrorCode.PROVIDER_UNAVAILABLE,
   ErrorCode.NETWORK_ERROR,
+  ErrorCode.PROVIDER_COOLDOWN,
 ]);
 
 /** Returns the default recoverability for an error code. */
 export function defaultRecoverability(code: string): ProviderErrorRecoverability {
   return RECOVERABLE_CODES.has(code) ? 'recoverable' : 'terminal';
 }
+
+/**
+ * Brand shared by every copy of omniweave loaded in one process.
+ *
+ * `Symbol.for` reads the global symbol registry, so ESM and CJS builds, the main
+ * and `omniweave/testing` entries, or duplicate installs all produce the same
+ * key. Errors thrown by one copy are still recognized by another copy through
+ * {@link isProviderError}.
+ */
+const PROVIDER_ERROR_BRAND = Symbol.for('omniweave.ProviderError');
+
+/** Names accepted by the structural fallback for copies that predate the brand. */
+const PROVIDER_ERROR_NAMES: ReadonlySet<string> = new Set([
+  'ProviderError',
+  'LlmUpstreamResponseError',
+]);
 
 /**
  * Error type used across the core, HTTP layer and providers.
@@ -82,6 +100,8 @@ export class ProviderError extends Error {
   constructor(code: string, message: string, options: ProviderErrorOptions = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.name = 'ProviderError';
+    // Non-enumerable so the brand never shows up in logs, JSON or toEqual snapshots.
+    Object.defineProperty(this, PROVIDER_ERROR_BRAND, { value: true });
     this.code = code;
     this.recoverability = options.recoverability ?? defaultRecoverability(code);
     if (options.providerName !== undefined) this.providerName = options.providerName;
@@ -224,6 +244,53 @@ export interface NormalizeErrorContext {
   fallbackRecoverability?: ProviderErrorRecoverability;
 }
 
+/**
+ * Returns true for a {@link ProviderError}, a subclass such as
+ * `LlmUpstreamResponseError`, or an equivalent object thrown by another copy of
+ * omniweave loaded in the same process (ESM vs CJS, `omniweave` vs
+ * `omniweave/testing`, or a duplicate install).
+ *
+ * Copies are matched by a process-wide brand first. Objects from unbranded
+ * versions fall back to a strict shape check: `name` must be `ProviderError` or
+ * `LlmUpstreamResponseError`, `code` a non-empty string, `message` a string and
+ * `recoverability` exactly `recoverable` or `terminal`. An incomplete object
+ * such as `{ name: 'ProviderError' }` is therefore not recognized.
+ */
+export function isProviderError(error: unknown): error is ProviderError {
+  if (error === null || typeof error !== 'object') return false;
+  if ((error as Record<symbol, unknown>)[PROVIDER_ERROR_BRAND] === true) return true;
+  const candidate = error as {
+    name?: unknown;
+    code?: unknown;
+    message?: unknown;
+    recoverability?: unknown;
+  };
+  return (
+    typeof candidate.name === 'string' &&
+    PROVIDER_ERROR_NAMES.has(candidate.name) &&
+    typeof candidate.code === 'string' &&
+    candidate.code.length > 0 &&
+    typeof candidate.message === 'string' &&
+    (candidate.recoverability === 'recoverable' || candidate.recoverability === 'terminal')
+  );
+}
+
+/** Rebuilds a ProviderError owned by this copy from an equivalent external one. */
+function adoptProviderError(error: ProviderError, context: NormalizeErrorContext): ProviderError {
+  const cause = (error as { cause?: unknown }).cause;
+  return new ProviderError(error.code, error.message, {
+    recoverability: error.recoverability,
+    providerName: error.providerName ?? context.providerName,
+    providerModel: error.providerModel ?? context.providerModel,
+    providerTaskId: error.providerTaskId,
+    details: error.details,
+    status: error.status,
+    retryAfterMs: error.retryAfterMs,
+    messageKey: error.messageKey,
+    cause: cause === undefined ? error : cause,
+  });
+}
+
 /** Converts any thrown value into a ProviderError, preserving ProviderError metadata. */
 export function toProviderError(error: unknown, context: NormalizeErrorContext = {}): ProviderError {
   if (error instanceof ProviderError) {
@@ -244,6 +311,12 @@ export function toProviderError(error: unknown, context: NormalizeErrorContext =
       });
     }
     return error;
+  }
+
+  // Another copy of omniweave (ESM/CJS, main/testing entry, duplicate install).
+  // Rebuild it locally so callers get a class instance with `toInfo()`.
+  if (isProviderError(error)) {
+    return adoptProviderError(error, context);
   }
 
   const message = error instanceof Error ? error.message : String(error);

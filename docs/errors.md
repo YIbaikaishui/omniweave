@@ -32,6 +32,7 @@ Provider `process()` methods return `{ error }`; `queryStatus()` methods throw `
 | `CANCELLED` | terminal | Caller aborted via `AbortSignal` |
 | `RETRY_LIMIT_EXCEEDED` | terminal | Chain guardrail: `maxAttempts` reached |
 | `TASK_BUDGET_EXCEEDED` | terminal | Chain guardrail: `budgetPoints` would be exceeded |
+| `PROVIDER_COOLDOWN` | recoverable | Optional cross-task cooldown skipped this binding (`retryAfterMs` carries the remainder) |
 | `FAILED_REASON` | inherits last cause | Multiple chain tiers failed; original error is in `details.cause` |
 | `NO_AVAILABLE_PROVIDER` | terminal | Catalog has no matching enabled binding, or direct mode cannot pick a provider |
 | `PROVIDER_NOT_REGISTERED` | recovered as recoverable inside a chain | A binding names a provider that is not registered |
@@ -40,7 +41,20 @@ Provider `process()` methods return `{ error }`; `queryStatus()` methods throw `
 | `REMOTE_FILE_ERROR` | terminal | Remote reference asset failed protocol/host/size validation or download |
 | `ARK_ERROR`, `WANX_ERROR`, `LLMS_BEST_ERROR`, `AGNES_ERROR`, `SENSENOVA_ERROR`, `MINIMAX_ERROR`, `PROVIDER_ERROR` | terminal | Provider-specific failure without a more specific classification |
 
-`ErrorCode`, `ProviderError`, `classifyUpstreamMessage`, `errorFromHttpStatus`, `toProviderError` and `upstreamFailure` are exported from `omniweave`.
+`ErrorCode`, `ProviderError`, `isProviderError`, `classifyUpstreamMessage`, `errorFromHttpStatus`, `toProviderError` and `upstreamFailure` are exported from `omniweave`.
+
+### Errors from another copy of omniweave
+
+An app can end up with more than one copy of omniweave in memory: the ESM and CJS builds, the root and `omniweave/testing` entries (both are bundled separately), or a duplicated install pulled in by a plugin. A `ProviderError` thrown by one copy is not `instanceof` the class of another, so plain `instanceof` checks used to turn a recoverable error into `PROVIDER_ERROR` / `terminal` and stop the fallback chain at tier 1.
+
+Every `ProviderError` now carries a non-enumerable brand (`Symbol.for('omniweave.ProviderError')`), and:
+
+- `isProviderError(value)` recognizes branded errors from any copy. For unbranded errors it falls back to a strict shape check: `name` is `ProviderError` or `LlmUpstreamResponseError`, `code` is a non-empty string, `message` is a string and `recoverability` is exactly `recoverable` or `terminal`. An incomplete look-alike such as `{ name: 'ProviderError' }` is not recognized and still becomes `PROVIDER_ERROR`.
+- `toProviderError()` rebuilds a local `ProviderError` from a foreign one and copies `code`, `message`, `recoverability`, `providerName`, `providerModel`, `providerTaskId`, `details`, `status`, `retryAfterMs` and `messageKey`. The explicit `recoverability` is kept; it is never recomputed from the code.
+- `HttpClient` and the bundled providers use `isProviderError()` / `toProviderError()` instead of bare `instanceof`, so retry and fallback decisions survive a mixed install, and callers always receive an error from their own copy.
+- `isUpstreamResponseError()` matches a foreign upstream-shape error through the same brand plus `code === "UPSTREAM_RESPONSE_INVALID"`. If the match came from the shape fallback rather than the brand, only `code` and the inherited `ProviderError` fields are guaranteed; `snapshot`, `context`, `contentType` and `bodyPreview` may be absent.
+
+The brand is preferred; the shape check exists only so objects built by older versions (or by hand) are still understood. `value instanceof ProviderError` in userland code remains false across copies; use `isProviderError()` or `toProviderError()` when a plugin's errors must be recognized by a host with another copy.
 
 ## HTTP mapping
 
@@ -108,6 +122,8 @@ When the body is valid JSON but a nested field is missing, `upstreamShapeError(p
 | Exactly one tier failed | The original error code is preserved. |
 | No matching binding (when a catalog is configured) | `NO_AVAILABLE_PROVIDER` (terminal). |
 | Unregistered provider in a binding | Recorded as failed; chain continues to the next binding. |
+| Provider cooling down (opt-in) | Recorded as failed with `PROVIDER_COOLDOWN`; chain continues. Skips consume neither `maxAttempts` nor budget. |
+| Remote task reported `FAILED` and failover is enabled | `ProviderChain.failover` records a `failed` usage event for the accepted tier and continues at the next tier; the result's `attempts` is the merged ledger. |
 
 Each attempt entry contains `logicalModel`, `providerName`, `providerModel`, `status` (`failed`, `accepted`, `succeeded`), `tier` (1-based channel ordinal, including skipped bindings), `code`, `message`, `providerTaskId`, `recoverability` and `fallbackFrom` (`providerName`, `providerModel`, `code`, `reason` from the previous failed tier, or `null` for tier 1).
 
@@ -129,6 +145,7 @@ interface UsageEvent {
   estimatedCost: number;
   estimated: true;
   status: 'accepted' | 'succeeded' | 'failed';
+  providerTaskId?: string;
   meta?: Record<string, unknown>;
 }
 ```
@@ -136,6 +153,8 @@ interface UsageEvent {
 `unitPrice` comes from the catalog: resolution option cost, then model cost, then `getModelCost`, then `0`. The default cost calculator multiplies by `n` and by `ceil(duration / 5)` when `duration > 5`; pass `costCalculator` to the chain to change the formula. Host attribution (`userId`, `tenantId`, etc.) travels in `task.meta` and is copied to `event.meta`.
 
 `accepted` events are recorded when an asynchronous task is submitted. Hosts that settle usage after polling can record a terminal `succeeded` event once `runTask()` completes; see `examples/mock-quickstart.ts`.
+
+`providerTaskId` is present on `accepted` events and on the `failed` event written by a failover. Recording both under the same remote task id lets a host close the original row instead of counting a failed generation and its replacement as two separate charges.
 
 ## Task runner terminal errors
 
@@ -145,7 +164,10 @@ interface UsageEvent {
 - thrown `ProviderError` during polling → retried while `recoverability === "recoverable"`, otherwise `FAILED`;
 - `AbortSignal` → best-effort `cancel()`, `status: "CANCELED"`, error code `CANCELLED`;
 - `timeoutMs` → best-effort `cancel()`, `status: "TIMED_OUT"`, error code `TIMEOUT`;
-- accepted task without `queryStatus` support → `UNSUPPORTED_OPERATION`.
+- accepted task without `queryStatus` support → `UNSUPPORTED_OPERATION`;
+- `queryStatus()` returns `FAILED` while `failoverOnTaskFailure` is on → `source.failover` runs once (up to `maxTaskFailovers`) and polling continues on the new task id. Submit errors, cancellation, timeouts and unknown states never trigger a failover;
+- canceled/timed out while the failover is submitting → the old task id is canceled and a backup id that arrives late is canceled once; no additional failover is attempted. Cancellation is best-effort (a provider may be unable to revoke work, and an id that never arrives cannot be canceled);
+- `chain.failover()` without `priorAttempts` where the provider name appears more than once in the chain, or with `budgetPoints` but no ledger → `INVALID_INPUT`, no provider call, so no tier is guessed and no budget is reset.
 
 Errors thrown by an injected `sleep` function propagate to the caller unless the task was actually aborted or timed out; only abort-time rejections are converted into `CANCELED` / `TIMED_OUT`.
 
