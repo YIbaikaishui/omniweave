@@ -284,6 +284,8 @@ const client = createClient({
 
 仅对 5xx、408、429、网络错误与超时重试（以及显式 opt-in 的场景，如 LLMS.BEST 通道不可用的 400）。其余 4xx、结构异常的 2xx 与调用方主动取消从不重试。支持 `Retry-After` 与有界抖动。
 
+所有提交请求都是 POST，每次尝试都是真实付费调用：上游 5xx 或超时窗口内，一个任务可能被重复计费。在客户端设置 `retry: { idempotentOnly: true }` 可让非幂等请求只发送一次：GET 照常重试；POST/PUT/PATCH 在结果未知（5xx/408、超时、网络错误）时失败会带上 `requestOutcomeUnknown` 标记，链路不再把它重投给下一档供应商。默认关闭——不设置该选项时行为完全不变。没有客户端幂等键时，上游"已入队仍回 5xx"的场景无法彻底根治，局限见 [docs/errors.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md)。
+
 完整表格、attempt 账本与用量事件说明见 [docs/errors.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md)。
 
 插件自带另一份 omniweave 时抛出的错误同样能被识别：每个 `ProviderError` 都带进程级品牌，`isProviderError()` 另外接受严格结构兜底，`toProviderError()` 会重建本地实例并保留原 `code` 与 `recoverability`。详见[跨副本错误](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md#errors-from-another-copy-of-omniweave)。

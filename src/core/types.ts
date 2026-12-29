@@ -156,6 +156,17 @@ export interface RetryConfig {
   factor?: number;
   /** Jitter fraction in [0, 1]. Defaults to 0.2. */
   jitter?: number;
+  /**
+   * Retry idempotent methods only (GET, HEAD, OPTIONS, DELETE). Defaults to false.
+   *
+   * When enabled, non-idempotent submissions (POST, PUT, PATCH) are sent once:
+   * the default rules never resend them, because a timeout, network failure or
+   * 5xx/408 response may already have been accepted and billed upstream. An
+   * explicit `retryOn` opt-in still applies, and a failure whose outcome is
+   * unknown carries `details.requestOutcomeUnknown: true`, which stops provider
+   * chains from re-dispatching the task on another tier.
+   */
+  idempotentOnly?: boolean;
 }
 
 export interface RequestConfig {

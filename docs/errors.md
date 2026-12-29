@@ -88,6 +88,10 @@ Every bundled provider is tested against the same ten input classes: 400, 401, 4
 - **Retry-After:** numeric seconds and HTTP-date values are honored; the server delay replaces computed backoff for that attempt.
 - **Timeouts:** each attempt uses an `AbortController` timer; an aborted caller signal stops immediately and is not retried.
 - **Opt-out:** pass `retry: { maxRetries: 0 }` to disable retries, or inject `sleep` in tests.
+- **Method dimension (opt-in):** `retry: { idempotentOnly: true }` retries only idempotent methods (`GET`, `HEAD`, `OPTIONS`, `DELETE`) by the default rules. Non-idempotent submissions (`POST`, `PUT`, `PATCH`) are sent once, because a 5xx/408, `TIMEOUT` or `NETWORK_ERROR` may already have been accepted upstream. A `retryOn` predicate can still opt an explicit rejection in (for example the LLMS.BEST channel-unavailable 400).
+- **Outcome-unknown marker:** in the same mode, a failed non-idempotent request whose outcome is unknown (`TIMEOUT`, `NETWORK_ERROR`, HTTP 5xx/408) is thrown with `details.requestOutcomeUnknown: true`; code, message, status and recoverability are preserved. `ProviderChain` stops at that tier and records one `failed` usage event instead of re-dispatching on the next provider. This is off by default: omitting the option or setting `idempotentOnly: false` keeps the original retry and failover behavior.
+
+Limitation: an upstream that queues a job and *still* answers 5xx/408 (or times out after accepting it) cannot be fully protected without a client idempotency key. `idempotentOnly` stops the library from adding more duplicate submissions and from failing over to another tier, but it cannot revoke a submission the provider already accepted.
 
 ## Upstream response diagnostics
 
@@ -113,6 +117,7 @@ When the body is valid JSON but a nested field is missing, `upstreamShapeError(p
 | --- | --- |
 | Binding has no API key | Recorded as failed with `PROVIDER_CREDENTIAL_MISSING`; chain continues. Skips do not count toward `maxAttempts`. |
 | Provider returns `recoverable` error | Recorded as failed; chain continues to the next binding. Failed attempts do not consume budget. |
+| Provider fails a non-idempotent submission with `details.requestOutcomeUnknown` | Recorded as failed with a single `failed` usage event; the chain stops and does not call the next tier, because the original job may still be running and billing. |
 | Provider returns `terminal` error | Chain stops and returns that error; usage event `failed` is recorded. |
 | Next real call would exceed `maxAttempts` (or explicit `maxAttempts <= 0`) | `RETRY_LIMIT_EXCEEDED` (terminal); no further provider is called. |
 | Next attempt estimate would exceed `budgetPoints` | `TASK_BUDGET_EXCEEDED` (terminal); no provider is called. |

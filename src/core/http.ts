@@ -89,6 +89,7 @@ function normalizeRetry(
     maxDelay: Math.max(0, Number.isFinite(merged.maxDelay) ? merged.maxDelay : 0),
     factor: Math.max(1, Number.isFinite(merged.factor) ? (merged.factor as number) : 2),
     jitter: Math.min(1, Math.max(0, Number.isFinite(merged.jitter) ? (merged.jitter as number) : 0)),
+    idempotentOnly: merged.idempotentOnly === true,
   };
 }
 
@@ -125,7 +126,31 @@ export function computeBackoffDelay(
   return Math.max(0, Math.round(capped * multiplier));
 }
 
-function isDefaultRetryable(error: ProviderError): boolean {
+const IDEMPOTENT_METHODS: ReadonlySet<string> = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
+
+function isIdempotentMethod(method: string): boolean {
+  return IDEMPOTENT_METHODS.has(method.toUpperCase());
+}
+
+/**
+ * True when a failed request may nonetheless have been accepted upstream: a
+ * timeout or network failure happened after the request was sent, and a 5xx/408
+ * response can arrive after a gateway already queued the job.
+ */
+function mayHaveReachedUpstream(error: ProviderError): boolean {
+  if (error.code === ErrorCode.TIMEOUT || error.code === ErrorCode.NETWORK_ERROR) {
+    return true;
+  }
+  return error.status !== undefined && (error.status === 408 || error.status >= 500);
+}
+
+function isDefaultRetryable(error: ProviderError, method: string, retry: RetryConfig): boolean {
+  // With `idempotentOnly`, the default rules never resend a non-idempotent
+  // request (for example a paid POST submission) because the outcome of the
+  // failed attempt is unknown. `retryOn` can still opt specific responses in.
+  if (retry.idempotentOnly === true && !isIdempotentMethod(method)) {
+    return false;
+  }
   if (error.status !== undefined) {
     return error.status === 408 || error.status === 429 || error.status >= 500;
   }
@@ -162,7 +187,11 @@ function extractHttpDetail(text: string): string {
  * - retries 5xx, 408, 429, network errors and timeouts;
  * - never retries other 4xx responses unless `retryOn` explicitly opts in;
  * - never retries {@link LlmUpstreamResponseError} (malformed 2xx bodies);
- * - never retries once the caller's AbortSignal is aborted.
+ * - never retries once the caller's AbortSignal is aborted;
+ * - with `retry.idempotentOnly`, only retries idempotent methods by default and
+ *   marks a non-idempotent failure whose outcome is unknown with
+ *   `details.requestOutcomeUnknown = true`, so it is neither resent nor failed
+ *   over to another provider.
  */
 export class HttpClient {
   private readonly fetchOption?: FetchLike;
@@ -237,9 +266,10 @@ export class HttpClient {
             });
 
         lastError = error;
-        const canRetryByRule = isDefaultRetryable(error) || Boolean(config.retryOn?.(error));
+        const canRetryByRule =
+          isDefaultRetryable(error, method, retry) || Boolean(config.retryOn?.(error));
         if (!canRetryByRule || attempt >= retry.maxRetries) {
-          throw error;
+          throw this.withRequestOutcomeUnknown(error, method, retry);
         }
 
         const delayMs =
@@ -271,6 +301,35 @@ export class HttpClient {
         ...providerContext,
       })
     );
+  }
+
+  /**
+   * In `idempotentOnly` mode, annotates a non-idempotent failure whose outcome
+   * is unknown (timeout, network error or a possibly-accepted 5xx/408) with
+   * `details.requestOutcomeUnknown = true`. Code, message, status and
+   * recoverability stay intact; provider chains read the flag to stop instead
+   * of re-dispatching a job that may already be running and billing. Every
+   * other case returns the original error unchanged.
+   */
+  private withRequestOutcomeUnknown(
+    error: ProviderError,
+    method: string,
+    retry: RetryConfig,
+  ): ProviderError {
+    if (retry.idempotentOnly !== true || isIdempotentMethod(method) || !mayHaveReachedUpstream(error)) {
+      return error;
+    }
+    return new ProviderError(error.code, error.message, {
+      recoverability: error.recoverability,
+      providerName: error.providerName,
+      providerModel: error.providerModel,
+      providerTaskId: error.providerTaskId,
+      details: { ...(error.details ?? {}), requestOutcomeUnknown: true },
+      status: error.status,
+      retryAfterMs: error.retryAfterMs,
+      messageKey: error.messageKey,
+      cause: error,
+    });
   }
 
   private async executeOnce<T>(

@@ -340,6 +340,86 @@ describe('ProviderChain: fallback semantics', () => {
   });
 });
 
+describe('ProviderChain: outcome-unknown submissions', () => {
+  it('stops at the submitting tier when the failure may already be accepted', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [
+        {
+          error: {
+            code: ErrorCode.TIMEOUT,
+            message: 'Request timed out after 120000ms (POST /images/generations)',
+            recoverability: 'recoverable',
+            details: { requestOutcomeUnknown: true },
+          },
+        },
+      ],
+    });
+    const secondary = createMockProvider({
+      name: 'secondary',
+      processResults: [{ providerTaskId: 'remote-2' }],
+    });
+    const usage: UsageEvent[] = [];
+    const chain = chainWith(
+      { primary, secondary },
+      {
+        credentials: createCredentials(),
+        catalog: twoBindingCatalog(),
+        usageRecorder: { record: (event) => usage.push(event) },
+      },
+    );
+
+    const result = await chain.process(imageTask({ model: 'logical-model' }));
+
+    expect(result.providerTaskId).toBeUndefined();
+    expect(result.error).toMatchObject({
+      code: ErrorCode.TIMEOUT,
+      recoverability: 'recoverable',
+      details: { requestOutcomeUnknown: true },
+    });
+    expect(result.attempts).toHaveLength(1);
+    expect(result.attempts[0]).toMatchObject({
+      providerName: 'primary',
+      status: 'failed',
+      code: ErrorCode.TIMEOUT,
+      tier: 1,
+    });
+    expect(secondary.calls.process).toHaveLength(0);
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({ status: 'failed', provider: 'primary' });
+  });
+
+  it('still fails over on a recoverable timeout without the outcome-unknown marker', async () => {
+    const primary = createMockProvider({
+      name: 'primary',
+      processResults: [
+        {
+          error: {
+            code: ErrorCode.TIMEOUT,
+            message: 'polling read timed out',
+            recoverability: 'recoverable',
+          },
+        },
+      ],
+    });
+    const secondary = createMockProvider({
+      name: 'secondary',
+      processResults: [{ providerTaskId: 'remote-2' }],
+    });
+    const chain = chainWith(
+      { primary, secondary },
+      { credentials: createCredentials(), catalog: twoBindingCatalog() },
+    );
+
+    const result = await chain.process(imageTask({ model: 'logical-model' }));
+
+    expect(result.error).toBeUndefined();
+    expect(result.providerTaskId).toBe('secondary:remote-2');
+    expect(result.attempts).toHaveLength(2);
+    expect(secondary.calls.process).toHaveLength(1);
+  });
+});
+
 describe('ProviderChain: routing via JsonModelCatalog', () => {
   it('routes wan2.7 inputs to the matching variant provider model', async () => {
     const wanx = createMockProvider({

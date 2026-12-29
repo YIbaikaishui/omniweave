@@ -205,6 +205,7 @@ A catalog with zero matching bindings returns `NO_AVAILABLE_PROVIDER`; it does n
 | `env` | Environment map used by the default credential provider and Wanx model env defaults |
 | `fetch` | Injectable `fetch` implementation (defaults to `globalThis.fetch`) |
 | `retry` | Default retry overrides applied to every provider request |
+| `retry.idempotentOnly` | When `true`, retry only idempotent methods (GET/HEAD/OPTIONS/DELETE) and stop cross-provider re-dispatch on outcome-unknown submissions; default `false` |
 | `sleep` | Injectable sleep function for backoff |
 | `timeoutMs` | Default per-request timeout. Precedence: provider `timeoutMs` option → `catalog.getDefaultTimeout()` → 30 s |
 | `logger` | Optional `{ debug?, info?, warn?, error? }` sink; silent by default |

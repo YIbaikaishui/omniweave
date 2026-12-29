@@ -567,6 +567,17 @@ export class ProviderChain {
           lastError = error;
           this.recordProviderFailure(binding.providerName, error);
 
+          // A non-idempotent submission whose outcome is unknown (timeout,
+          // network failure, or a 5xx/408 that may already have been accepted)
+          // must not be re-dispatched on the next tier: the original job may
+          // still be running and billing. Stop here, record the one failed
+          // event and surface the original error with its requestOutcomeUnknown
+          // marker instead of failing over.
+          if (error.details?.requestOutcomeUnknown === true) {
+            this.recordUsage(task, logicalModel, binding.providerName, providerModel, 'failed');
+            return { error, attempts };
+          }
+
           if (error.recoverability !== 'recoverable') {
             this.recordUsage(task, logicalModel, binding.providerName, providerModel, 'failed');
             return { error, attempts };

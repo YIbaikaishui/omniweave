@@ -262,6 +262,150 @@ describe('HttpClient: retry policy', () => {
     expect(delays).toEqual([0, 0, 0]);
   });
 
+  it('retries POST submissions by default, so a transient 503 is resent', async () => {
+    const mock = createMockFetch([
+      { status: 503, body: { error: { message: 'overloaded' } } },
+      { status: 503, body: { error: { message: 'overloaded' } } },
+      { body: { id: 'task-1' } },
+    ]);
+    const { delays, sleep } = sleepSpy();
+    const client = new HttpClient({
+      fetch: mock,
+      retry: { maxRetries: 3, baseDelay: 10, maxDelay: 20, jitter: 0 },
+      sleep,
+    });
+
+    await expect(
+      client.requestJson('https://api.example/submit', { method: 'POST', providerName: 'ark' }),
+    ).resolves.toEqual({ id: 'task-1' });
+    expect(mock.calls).toHaveLength(3);
+    expect(delays).toEqual([10, 20]);
+  });
+
+  it.each([500, 503, 408] as const)(
+    'sends a POST %i once under idempotentOnly and marks the outcome unknown',
+    async (status) => {
+      const mock = createMockFetch([{ status, body: { error: { message: 'upstream failed' } } }]);
+      const { delays, sleep } = sleepSpy();
+      const client = new HttpClient({
+        fetch: mock,
+        retry: { maxRetries: 3, baseDelay: 10, maxDelay: 20, jitter: 0, idempotentOnly: true },
+        sleep,
+      });
+
+      const error = await client
+        .requestJson('https://api.example/submit', { method: 'POST', providerName: 'ark' })
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(ProviderError);
+      expect(error).toMatchObject({ status, recoverability: 'recoverable' });
+      expect((error as ProviderError).details).toMatchObject({ requestOutcomeUnknown: true });
+      expect(mock.calls).toHaveLength(1);
+      expect(delays).toEqual([]);
+    },
+  );
+
+  it('still retries GET under idempotentOnly', async () => {
+    const mock = createMockFetch([
+      { status: 503, body: { error: { message: 'overloaded' } } },
+      { body: { ok: true } },
+    ]);
+    const { sleep } = sleepSpy();
+    const client = new HttpClient({
+      fetch: mock,
+      retry: { maxRetries: 2, baseDelay: 0, maxDelay: 0, jitter: 0, idempotentOnly: true },
+      sleep,
+    });
+
+    await expect(client.requestJson('https://api.example/status')).resolves.toEqual({ ok: true });
+    expect(mock.calls).toHaveLength(2);
+  });
+
+  it('sends a POST timeout once under idempotentOnly and marks the outcome unknown', async () => {
+    let attempts = 0;
+    const hangingFetch = (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      attempts += 1;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    };
+    const client = new HttpClient({
+      fetch: hangingFetch,
+      sleep: async () => undefined,
+      retry: { maxRetries: 2, idempotentOnly: true },
+    });
+
+    const error = await client
+      .requestJson('https://api.example/submit', {
+        method: 'POST',
+        timeout: 5,
+        providerName: 'ark',
+      })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: ErrorCode.TIMEOUT, recoverability: 'recoverable' });
+    expect((error as ProviderError).details).toMatchObject({ requestOutcomeUnknown: true });
+    expect(attempts).toBe(1);
+  });
+
+  it('sends a POST network failure once under idempotentOnly and marks the outcome unknown', async () => {
+    const mock = createMockFetch([{ throwError: 'fetch failed' }]);
+    const client = new HttpClient({
+      fetch: mock,
+      sleep: async () => undefined,
+      retry: { maxRetries: 2, baseDelay: 0, maxDelay: 0, jitter: 0, idempotentOnly: true },
+    });
+
+    const error = await client
+      .requestJson('https://api.example/submit', { method: 'POST', providerName: 'ark' })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: ErrorCode.NETWORK_ERROR, recoverability: 'recoverable' });
+    expect((error as ProviderError).details).toMatchObject({ requestOutcomeUnknown: true });
+    expect(mock.calls).toHaveLength(1);
+  });
+
+  it('keeps retrying and adds no marker when idempotentOnly is off', async () => {
+    const mock = createMockFetch([{ throwError: 'fetch failed' }]);
+    const { delays, sleep } = sleepSpy();
+    const client = new HttpClient({
+      fetch: mock,
+      retry: { maxRetries: 1, baseDelay: 0, maxDelay: 0, jitter: 0 },
+      sleep,
+    });
+
+    const error = await client
+      .requestJson('https://api.example/submit', { method: 'POST', providerName: 'ark' })
+      .catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({ code: ErrorCode.NETWORK_ERROR });
+    expect((error as ProviderError).details?.requestOutcomeUnknown).toBeUndefined();
+    expect(mock.calls).toHaveLength(2);
+    expect(delays).toEqual([0]);
+  });
+
+  it('lets retryOn still opt a rejected POST into retries under idempotentOnly', async () => {
+    const mock = createMockFetch([
+      { status: 400, body: { error: { message: 'No available channel for model cheap' } } },
+      { body: { ok: true } },
+    ]);
+    const { sleep } = sleepSpy();
+    const client = new HttpClient({
+      fetch: mock,
+      retry: { maxRetries: 1, baseDelay: 0, maxDelay: 0, jitter: 0, idempotentOnly: true },
+      sleep,
+    });
+
+    await expect(
+      client.requestJson('https://api.example/submit', {
+        method: 'POST',
+        providerName: 'llms-best',
+        retryOn: (candidate) => candidate.code === ErrorCode.MODEL_CHANNEL_UNAVAILABLE,
+      }),
+    ).resolves.toEqual({ ok: true });
+    expect(mock.calls).toHaveLength(2);
+  });
+
   it('retries network failures and times out hanging requests', async () => {
     const mock = createMockFetch([
       { throwError: 'fetch failed' },

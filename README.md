@@ -284,6 +284,8 @@ Every error has a stable `code`, an English `message` and `recoverability` (`rec
 
 Retries apply only to 5xx, 408, 429, network errors and timeouts (plus explicit opt-ins such as LLMS.BEST channel-unavailable 400s). Other 4xx, malformed 2xx bodies and caller aborts are never retried. `Retry-After` and bounded jitter are supported.
 
+Because every submission is a POST and each attempt is a real paid call, one task can be billed several times inside a 5xx or timeout window. Set `retry: { idempotentOnly: true }` in the client to send non-idempotent methods once: GET still retries, POST/PUT/PATCH failures whose outcome is unknown (5xx/408, timeout, network error) are marked `requestOutcomeUnknown` and stop provider chains from re-dispatching on another tier. Default is off — existing behavior does not change until you opt in. Without client idempotency keys an upstream that queues work and then answers 5xx cannot be fully protected; see the limitations in [docs/errors.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md#retry-policy).
+
 Full tables, attempt ledger and usage event reference: [docs/errors.md](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md).
 
 Errors thrown by a plugin that bundles its own copy of omniweave are still recognized: every `ProviderError` carries a process-wide brand, `isProviderError()` accepts a strict shape as a fallback, and `toProviderError()` rebuilds a local instance with the same code and `recoverability`. See [cross-copy errors](https://github.com/YIbaikaishui/omniweave/blob/main/docs/errors.md#errors-from-another-copy-of-omniweave).
